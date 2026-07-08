@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TRON Masterclass — Reading the Machine</title>
+<style>
+  :root{
+    --bg:#0a0d12;
+    --panel:#11161d;
+    --panel-2:#161d26;
+    --line:#232b36;
+    --ink:#dbe4ee;
+    --ink-dim:#8493a6;
+    --cyan:#4fd1e8;
+    --cyan-dim:#2a5f6e;
+    --bull:#35c979;
+    --bear:#ff5d6c;
+    --amp:#b98af0;
+    --amber:#e8b64f;
+    --mono:'IBM Plex Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+    --sans:'IBM Plex Sans', -apple-system, 'Segoe UI', sans-serif;
+  }
+  *{box-sizing:border-box; margin:0; padding:0;}
+  html{scroll-behavior:smooth;}
+  body{
+    background:var(--bg);
+    color:var(--ink);
+    font-family:var(--sans);
+    line-height:1.6;
+    font-size:16px;
+  }
+  ::selection{background:var(--cyan-dim); color:#fff;}
+
+  /* ---------- layout shell ---------- */
+  .shell{display:flex; min-height:100vh;}
+  nav.rail{
+    width:230px; flex-shrink:0;
+    background:var(--panel);
+    border-right:1px solid var(--line);
+    position:sticky; top:0; height:100vh;
+    padding:28px 0 28px 0;
+    overflow-y:auto;
+  }
+  nav.rail .brand{
+    font-family:var(--mono);
+    font-size:13px; letter-spacing:.14em;
+    color:var(--cyan);
+    padding:0 24px 20px 24px;
+    border-bottom:1px solid var(--line);
+    margin-bottom:14px;
+  }
+  nav.rail .brand span{display:block; color:var(--ink-dim); font-size:11px; margin-top:4px; letter-spacing:.08em;}
+  nav.rail a{
+    display:block; padding:9px 24px;
+    color:var(--ink-dim); text-decoration:none;
+    font-size:13.5px; border-left:2px solid transparent;
+    transition:.15s;
+  }
+  nav.rail a:hover, nav.rail a.active{
+    color:var(--ink); border-left-color:var(--cyan);
+    background:rgba(79,209,232,0.05);
+  }
+  nav.rail .num{font-family:var(--mono); color:var(--cyan); font-size:11px; margin-right:8px;}
+
+  main{flex:1; min-width:0;}
+  section{
+    padding:76px 64px;
+    max-width:920px;
+    border-bottom:1px solid var(--line);
+  }
+  @media(max-width:900px){
+    .shell{flex-direction:column;}
+    nav.rail{width:100%; height:auto; position:relative; padding:16px 0;}
+    section{padding:48px 24px;}
+  }
+
+  h1,h2,h3{font-family:var(--sans); font-weight:600; letter-spacing:-0.01em;}
+  h2{font-size:2rem; margin-bottom:8px;}
+  h2 .eyebrow{
+    display:block; font-family:var(--mono); font-size:12px;
+    color:var(--cyan); letter-spacing:.16em; margin-bottom:10px; font-weight:500;
+  }
+  h3{font-size:1.15rem; margin:28px 0 10px 0; color:var(--ink);}
+  p{color:var(--ink); margin-bottom:14px; max-width:70ch;}
+  p.lede{font-size:1.1rem; color:var(--ink-dim); max-width:65ch;}
+  a.inline{color:var(--cyan); text-decoration:underline; text-decoration-color:var(--cyan-dim);}
+  ul{margin:0 0 16px 20px;} li{margin-bottom:6px;}
+
+  /* ---------- hero ---------- */
+  .hero{
+    padding:90px 64px 76px 64px;
+    background:
+      radial-gradient(circle at 15% 20%, rgba(79,209,232,0.08), transparent 40%),
+      radial-gradient(circle at 85% 60%, rgba(185,138,240,0.06), transparent 45%),
+      var(--bg);
+    border-bottom:1px solid var(--line);
+    position:relative;
+    overflow:hidden;
+  }
+  .hero-tag{
+    font-family:var(--mono); font-size:12px; color:var(--cyan);
+    letter-spacing:.2em; margin-bottom:20px; display:flex; align-items:center; gap:10px;
+  }
+  .hero-tag::before{content:''; width:7px; height:7px; background:var(--bull); border-radius:50%; box-shadow:0 0 8px var(--bull);}
+  .hero h1{font-size:2.9rem; line-height:1.12; max-width:14ch; margin-bottom:20px;}
+  .hero h1 em{font-style:normal; color:var(--cyan);}
+  .hero p.lede{font-size:1.15rem; max-width:56ch; margin-bottom:32px;}
+  .hero-meta{display:flex; gap:36px; flex-wrap:wrap; margin-top:36px;}
+  .hero-meta div{font-family:var(--mono); font-size:12px; color:var(--ink-dim);}
+  .hero-meta div b{display:block; color:var(--ink); font-size:15px; font-weight:600; margin-bottom:2px;}
+
+  /* ---------- signal ticker ---------- */
+  .ticker{
+    border-top:1px solid var(--line); border-bottom:1px solid var(--line);
+    background:var(--panel); overflow:hidden; white-space:nowrap;
+    padding:11px 0;
+  }
+  .ticker-track{display:inline-block; animation:scroll 32s linear infinite; font-family:var(--mono); font-size:12.5px;}
+  .ticker-track span{margin:0 28px; color:var(--ink-dim);}
+  .ticker-track span.bull{color:var(--bull);} .ticker-track span.bear{color:var(--bear);} .ticker-track span.amp{color:var(--amp);}
+  @keyframes scroll{ from{transform:translateX(0);} to{transform:translateX(-50%);} }
+  @media (prefers-reduced-motion: reduce){ .ticker-track{animation:none;} }
+
+  /* ---------- components ---------- */
+  .callout{
+    background:var(--panel-2); border:1px solid var(--line); border-left:3px solid var(--cyan);
+    padding:18px 22px; border-radius:4px; margin:20px 0;
+  }
+  .callout.risk{border-left-color:var(--bear);}
+  .callout.risk .label{color:var(--bear);}
+  .callout .label{font-family:var(--mono); font-size:11px; letter-spacing:.12em; color:var(--cyan); margin-bottom:6px; display:block;}
+
+  table{width:100%; border-collapse:collapse; margin:18px 0 24px 0; font-size:14.5px;}
+  th{
+    text-align:left; font-family:var(--mono); font-size:11px; letter-spacing:.08em;
+    color:var(--cyan); padding:10px 14px; border-bottom:1px solid var(--line); text-transform:uppercase;
+  }
+  td{padding:11px 14px; border-bottom:1px solid var(--line); color:var(--ink-dim);}
+  td:first-child, th:first-child{color:var(--ink); font-weight:500;}
+  tr:hover td{background:rgba(79,209,232,0.03);}
+
+  .grid3{display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin:20px 0;}
+  @media(max-width:760px){.grid3{grid-template-columns:1fr;}}
+  .card{background:var(--panel-2); border:1px solid var(--line); border-radius:6px; padding:20px;}
+  .card h4{font-family:var(--mono); font-size:12px; color:var(--cyan); letter-spacing:.06em; margin-bottom:10px;}
+  .card .num{font-size:1.7rem; font-weight:700; color:var(--ink); margin-bottom:4px;}
+  .card p{font-size:13.5px; color:var(--ink-dim); margin:0;}
+
+  .worked{
+    font-family:var(--mono); font-size:13.5px; background:#0d1117; border:1px solid var(--line);
+    border-radius:6px; padding:20px 22px; margin:18px 0; color:var(--ink-dim); line-height:1.85;
+  }
+  .worked b{color:var(--ink);}
+  .worked .win{color:var(--bull);} .worked .loss{color:var(--bear);}
+
+  figure{margin:26px 0;}
+  figure img{width:100%; border-radius:6px; border:1px solid var(--line); display:block;}
+  figcaption{font-size:12.5px; color:var(--ink-dim); margin-top:8px; font-family:var(--mono);}
+
+  .glossary-item{
+    border:1px solid var(--line); border-radius:6px; padding:16px 20px; margin-bottom:12px;
+    background:var(--panel-2);
+  }
+  .glossary-item .tag{
+    display:inline-block; font-family:var(--mono); font-size:11px; padding:2px 9px;
+    border-radius:3px; margin-bottom:10px; letter-spacing:.05em;
+  }
+  .tag.bull{background:rgba(53,201,121,0.14); color:var(--bull);}
+  .tag.bear{background:rgba(255,93,108,0.14); color:var(--bear);}
+  .tag.amp{background:rgba(185,138,240,0.14); color:var(--amp);}
+  .tag.neu{background:rgba(79,209,232,0.14); color:var(--cyan);}
+  .glossary-item h4{font-size:15px; margin-bottom:6px; color:var(--ink);}
+  .glossary-item p{font-size:14px; margin:0; color:var(--ink-dim);}
+
+  .compare-strip{display:flex; gap:12px; margin:24px 0; flex-wrap:wrap;}
+  .compare-strip .pill{
+    flex:1; min-width:220px; background:var(--panel-2); border:1px solid var(--line);
+    border-radius:6px; padding:16px 18px;
+  }
+  .compare-strip .pill h5{font-family:var(--mono); font-size:11px; letter-spacing:.08em; margin-bottom:8px;}
+  .compare-strip .pill.m h5{color:var(--cyan);}
+  .compare-strip .pill.v h5{color:var(--amp);}
+  .compare-strip .pill.r h5{color:var(--bear);}
+  .compare-strip .pill p{font-size:13px; margin:0; color:var(--ink-dim);}
+
+  .checklist{list-style:none; margin:0 0 20px 0;}
+  .checklist li{
+    display:flex; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); font-size:14.5px; color:var(--ink);
+  }
+  .checklist li::before{content:'—'; color:var(--cyan); font-family:var(--mono); flex-shrink:0;}
+
+  footer{padding:50px 64px; color:var(--ink-dim); font-size:13px;}
+  footer a{color:var(--cyan);}
+
+  code.k{font-family:var(--mono); background:rgba(79,209,232,0.1); color:var(--cyan); padding:1px 6px; border-radius:3px; font-size:.88em;}
+
+  /* signature: confidence gate widget */
+  .gate-widget{
+    background:#0d1117; border:1px solid var(--line); border-radius:8px; padding:24px;
+    margin:26px 0; font-family:var(--mono);
+  }
+  .gate-row{margin-bottom:16px;}
+  .gate-row:last-child{margin-bottom:0;}
+  .gate-label{display:flex; justify-content:space-between; font-size:12px; margin-bottom:7px;}
+  .gate-label .side.bull{color:var(--bull);} .gate-label .side.bear{color:var(--bear);}
+  .gate-track{height:8px; background:#1a212b; border-radius:4px; overflow:hidden; position:relative;}
+  .gate-fill{height:100%; border-radius:4px; transition:width 1s ease;}
+  .gate-fill.bull{background:var(--bull);} .gate-fill.bear{background:var(--bear);}
+  .gate-threshold{
+    position:absolute; top:-3px; bottom:-3px; width:2px; background:var(--amber);
+  }
+  .gate-note{font-size:11px; color:var(--ink-dim); margin-top:6px;}
+
+  /* ============ CINEMATIC WALLPAPER SYSTEM ============ */
+  .wallpaper-layer{position:fixed;top:0;left:0;width:100vw;height:100vh;z-index:0;pointer-events:none;overflow:hidden;}
+  .wallpaper-slide{position:absolute;top:0;left:0;width:100%;height:100%;background-size:cover;background-position:center;opacity:0;transform:scale(1.15);transition:opacity 2.5s ease-in-out,transform 12s ease-out;filter:brightness(0.35) saturate(0.7);}
+  .wallpaper-slide.active{opacity:1;transform:scale(1.0);}
+  .wallpaper-slide::after{content:'';position:absolute;inset:0;background:linear-gradient(180deg,rgba(10,13,18,0.3) 0%,rgba(10,13,18,0.1) 30%,rgba(10,13,18,0.4) 70%,rgba(10,13,18,0.85) 100%);}
+  .wallpaper-vignette{position:fixed;inset:0;z-index:1;pointer-events:none;background:radial-gradient(ellipse at center,transparent 40%,rgba(10,13,18,0.6) 100%);}
+  .scanlines{position:fixed;inset:0;z-index:2;pointer-events:none;background:repeating-linear-gradient(0deg,transparent,transparent 2px,rgba(79,209,232,0.015) 2px,rgba(79,209,232,0.015) 4px);}
+  .particle-field{position:fixed;inset:0;z-index:2;pointer-events:none;overflow:hidden;}
+  .particle{position:absolute;width:2px;height:2px;background:var(--cyan);border-radius:50%;opacity:0;animation:floatParticle 8s ease-in-out infinite;}
+  @keyframes floatParticle{0%{transform:translateY(100vh) translateX(0);opacity:0;}10%{opacity:0.6;}90%{opacity:0.3;}100%{transform:translateY(-20vh) translateX(50px);opacity:0;}}
+
+  /* ============ LANDING PAGE ============ */
+  .landing-wrap{position:relative;z-index:10;min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:120px 24px 80px;}
+  .landing-hero{max-width:800px;}
+  .landing-hero h1{font-size:clamp(2.5rem,6vw,4.5rem);font-weight:800;line-height:1.1;margin-bottom:1.5rem;letter-spacing:-0.02em;}
+  .landing-hero h1 em{font-style:normal;color:var(--cyan);}
+  .landing-hero p.lede{font-size:1.25rem;color:var(--ink-dim);max-width:600px;margin:0 auto 2.5rem;line-height:1.6;}
+  .landing-badges{display:flex;gap:1rem;justify-content:center;flex-wrap:wrap;margin-bottom:2rem;}
+  .l-badge{background:var(--panel-2);border:1px solid var(--line);padding:6px 16px;border-radius:20px;font-family:var(--mono);font-size:0.75rem;color:var(--ink-dim);display:flex;align-items:center;gap:6px;}
+  .l-badge-dot{width:6px;height:6px;border-radius:50%;background:var(--bull);box-shadow:0 0 6px var(--bull);}
+  .l-badge-dot.cyan{background:var(--cyan);box-shadow:0 0 6px var(--cyan);}
+  .l-badge-dot.purple{background:var(--amp);box-shadow:0 0 6px var(--amp);}
+  .landing-ctas{display:flex;gap:1rem;justify-content:center;flex-wrap:wrap;margin-bottom:3rem;}
+  .l-btn{padding:14px 32px;border-radius:8px;font-weight:700;font-size:1rem;cursor:pointer;transition:all 0.3s;text-decoration:none;display:inline-flex;align-items:center;gap:8px;border:none;font-family:var(--sans);}
+  .l-btn-primary{background:var(--cyan);color:#000;}
+  .l-btn-primary:hover{transform:translateY(-2px);box-shadow:0 10px 40px rgba(79,209,232,0.25);}
+  .l-btn-secondary{background:transparent;color:var(--ink);border:1px solid var(--line);}
+  .l-btn-secondary:hover{border-color:var(--cyan);background:rgba(79,209,232,0.05);}
+  .landing-preview{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:2rem;max-width:500px;margin:0 auto;position:relative;}
+  .landing-preview::before{content:'TRON DASHBOARD PREVIEW';position:absolute;top:-10px;left:20px;background:var(--bg);padding:0 10px;font-family:var(--mono);font-size:0.65rem;color:var(--cyan);font-weight:700;letter-spacing:0.1em;}
+  .dash-mock{background:#0d1117;border-radius:10px;padding:1.25rem;font-family:var(--mono);font-size:0.8rem;}
+  .d-row{display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--line);}
+  .d-row:last-child{border-bottom:none;}
+  .d-label{color:var(--ink-dim);font-size:0.75rem;}
+  .d-val{font-weight:700;}
+  .d-val.bull{color:var(--bull);}
+  .d-val.bear{color:var(--bear);}
+  .d-val.cyan{color:var(--cyan);}
+  .d-bar{height:4px;background:var(--line);border-radius:2px;margin-top:4px;overflow:hidden;}
+  .d-bar-fill{height:100%;border-radius:2px;background:linear-gradient(90deg,var(--bull),var(--cyan));}
+  .landing-scroll{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);animation:bounce 2s infinite;}
+  @keyframes bounce{0%,100%{transform:translateX(-50%) translateY(0);}50%{transform:translateX(-50%) translateY(10px);}}
+  .landing-scroll span{display:block;width:1px;height:40px;background:linear-gradient(to bottom,var(--cyan),transparent);margin:0 auto;}
+
+  /* ============ SALES SECTIONS ============ */
+  .sales-section{position:relative;z-index:10;padding:80px 24px;max-width:1100px;margin:0 auto;border-bottom:1px solid var(--line);background:linear-gradient(180deg,rgba(10,13,18,0.97) 0%,rgba(10,13,18,0.95) 100%);}
+  .sales-section h2{font-size:2rem;margin-bottom:1rem;}
+  .sales-section h2 .eyebrow{display:block;font-family:var(--mono);font-size:11px;color:var(--cyan);letter-spacing:0.16em;margin-bottom:10px;font-weight:500;}
+  .sales-section p.lede{font-size:1.1rem;color:var(--ink-dim);max-width:65ch;margin-bottom:1.5rem;}
+  .problem-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.5rem;margin-top:2rem;}
+  .problem-card{background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:1.5rem;transition:all 0.3s;}
+  .problem-card:hover{border-color:var(--cyan);transform:translateY(-4px);}
+  .problem-icon{font-size:2rem;margin-bottom:0.75rem;}
+  .problem-card h3{font-size:1.1rem;margin-bottom:0.5rem;}
+  .problem-card p{font-size:0.9rem;color:var(--ink-dim);margin:0;}
+  .pricing-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.5rem;margin-top:2rem;}
+  .price-card{background:var(--panel-2);border:1px solid var(--line);border-radius:12px;padding:2rem;position:relative;transition:all 0.3s;}
+  .price-card:hover{transform:translateY(-6px);}
+  .price-card.featured{border-color:var(--cyan);box-shadow:0 0 40px rgba(79,209,232,0.05);}
+  .price-card.featured::before{content:'MOST POPULAR';position:absolute;top:-1px;left:50%;transform:translateX(-50%);background:var(--cyan);color:#000;padding:4px 16px;border-radius:0 0 6px 6px;font-family:var(--mono);font-size:0.65rem;font-weight:800;letter-spacing:0.1em;}
+  .price-card h3{font-size:1.2rem;margin-bottom:0.5rem;}
+  .price-card .price{font-size:2.5rem;font-weight:800;margin:0.75rem 0;color:var(--ink);}
+  .price-card .price-note{font-size:0.85rem;color:var(--ink-dim);margin-bottom:1.5rem;}
+  .price-features{list-style:none;margin-bottom:1.5rem;}
+  .price-features li{padding:0.4rem 0;color:var(--ink-dim);font-size:0.9rem;display:flex;align-items:center;gap:0.5rem;}
+  .price-features li::before{content:'✓';color:var(--bull);font-weight:700;}
+  .price-card .l-btn{width:100%;justify-content:center;}
+
+  /* ============ PASSWORD GATE ============ */
+  .gate-overlay{position:fixed;inset:0;background:rgba(10,13,18,0.98);z-index:9999;display:none;align-items:center;justify-content:center;backdrop-filter:blur(20px);}
+  .gate-overlay.active{display:flex;}
+  .gate-box{text-align:center;max-width:420px;width:90%;padding:3rem;background:var(--panel);border:1px solid var(--line);border-radius:16px;}
+  .gate-brand{font-family:var(--mono);font-size:11px;color:var(--cyan);letter-spacing:0.2em;margin-bottom:1.5rem;}
+  .gate-box h2{font-size:2rem;margin-bottom:0.75rem;}
+  .gate-box>p{color:var(--ink-dim);margin-bottom:2rem;font-size:0.95rem;}
+  .gate-input{width:100%;padding:14px;background:var(--panel-2);border:1px solid var(--line);border-radius:6px;color:var(--ink);font-family:var(--mono);font-size:1rem;text-align:center;letter-spacing:4px;margin-bottom:1rem;outline:none;}
+  .gate-input:focus{border-color:var(--cyan);}
+  .gate-btn{width:100%;padding:14px;background:var(--cyan);color:#000;border:none;border-radius:6px;font-weight:700;font-size:1rem;cursor:pointer;transition:all 0.3s;font-family:var(--sans);}
+  .gate-btn:hover{transform:translateY(-2px);box-shadow:0 10px 30px rgba(79,209,232,0.3);}
+  .gate-error{color:var(--bear);font-size:0.85rem;margin-top:0.75rem;display:none;}
+  .gate-hint{margin-top:1.5rem;font-size:0.8rem;color:var(--ink-dim);}
+  .gate-hint a{color:var(--cyan);text-decoration:none;}
+  .gate-keys{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:1rem;}
+  .gate-key-btn{padding:8px;background:var(--panel-2);border:1px solid var(--line);border-radius:4px;color:var(--ink-dim);font-family:var(--mono);font-size:0.8rem;text-align:center;cursor:pointer;transition:all 0.2s;}
+  .gate-key-btn:hover{border-color:var(--cyan);color:var(--cyan);}
+
+  /* ============ MASTERCLASS WRAPPER ============ */
+  #masterclassContent{display:none;position:relative;z-index:10;}
+  #masterclassContent.unlocked{display:block;animation:fadeInUp 1s ease;}
+  @keyframes fadeInUp{from{opacity:0;transform:translateY(40px);}to{opacity:1;transform:translateY(0);}}
+
+  /* Section parallax backgrounds */
+  .section-bg-wrap{position:relative;overflow:hidden;}
+  .section-bg-img{position:absolute;top:-10%;left:-5%;width:110%;height:120%;background-size:cover;background-position:center;opacity:0.06;transform:scale(1.1);pointer-events:none;filter:grayscale(0.5) brightness(0.5);}
+
+  /* Scroll reveal */
+  .reveal{opacity:0;transform:translateY(30px);transition:all 0.8s cubic-bezier(0.16,1,0.3,1);}
+  .reveal.visible{opacity:1;transform:translateY(0);}
+
+  /* Mobile */
+  @media(max-width:768px){
+    .landing-wrap{padding:100px 16px 60px;}
+    .landing-hero h1{font-size:2rem;}
+    .sales-section{padding:60px 16px;}
+    .problem-grid{grid-template-columns:1fr;}
+    .pricing-grid{grid-template-columns:1fr;}
+  }
+</style>
+</head>
+<body>
+
+<!-- ============ CINEMATIC WALLPAPERS ============ -->
+<div class="wallpaper-layer" id="wallpaperLayer">
+  <div class="wallpaper-slide active" style="background-image:url('assets/bg-matrix-face.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-lock-in.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-eye-chart.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-fingerprint.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-consciousness.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-circuit-brain.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-touch-chart.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-glassbox.png')"></div>
+  <div class="wallpaper-slide" style="background-image:url('assets/bg-tradingview-god.png')"></div>
+</div>
+<div class="wallpaper-vignette"></div>
+<div class="scanlines"></div>
+<div class="particle-field" id="particleField"></div>
+
+<!-- ============ PASSWORD GATE OVERLAY ============ -->
+<div class="gate-overlay" id="gateOverlay">
+  <div class="gate-box">
+    <div class="gate-brand">ABSOLUTE DOLLAR INTELLIGENCE</div>
+    <h2>Enter the War Room</h2>
+    <p>This masterclass is password-protected.<br>Request access via Telegram to receive your key.</p>
+    <input type="password" class="gate-input" id="gateInput" placeholder="••••••••" maxlength="20">
+    <button class="gate-btn" onclick="checkGate()">UNLOCK MASTERCLASS</button>
+    <div class="gate-error" id="gateError">Invalid key. Request access on Telegram.</div>
+    <div class="gate-hint">
+      <a href="https://t.me/+ANqhUQOF5_FiNTNk" target="_blank">→ Request Access on Telegram</a>
+    </div>
+    <div style="margin-top:16px;">
+      <p style="font-size:0.7rem;color:var(--ink-dim);margin-bottom:8px;font-family:var(--mono);">DEMO KEYS (click to use):</p>
+      <div class="gate-keys">
+        <div class="gate-key-btn" onclick="fillKey('TRON2026')">TRON2026</div>
+        <div class="gate-key-btn" onclick="fillKey('BETAACCESS')">BETAACCESS</div>
+        <div class="gate-key-btn" onclick="fillKey('ABSOLUTE')">ABSOLUTE</div>
+        <div class="gate-key-btn" onclick="fillKey('WARROOM')">WARROOM</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ LANDING PAGE (SALES COPY) ============ -->
+<div class="landing-wrap">
+  <div class="landing-hero">
+    <div class="landing-badges">
+      <span class="l-badge"><span class="l-badge-dot"></span> Beta Phase Live</span>
+      <span class="l-badge"><span class="l-badge-dot cyan"></span> PineScript v6</span>
+      <span class="l-badge"><span class="l-badge-dot purple"></span> 24/7 Synthetic Markets</span>
+    </div>
+    <h1>Stop Following Signals.<br><em>Start Understanding Them.</em></h1>
+    <p class="lede">TRON is a Glassbox Signal Generator — not a black box. Every label, every confidence score, every strike and expiry is explained in plain language. This masterclass teaches you to read TRON, not just copy it.</p>
+    <div class="landing-ctas">
+      <button class="l-btn l-btn-primary" onclick="openGate()">🔓 Unlock Masterclass</button>
+      <a href="https://t.me/+ANqhUQOF5_FiNTNk" target="_blank" class="l-btn l-btn-secondary">Join Telegram</a>
+    </div>
+  </div>
+
+  <div class="landing-preview">
+    <div class="dash-mock">
+      <div class="d-row"><span class="d-label">I AM</span><span class="d-val bull">BULLISH • CALL • 75%</span></div>
+      <div class="d-row"><span class="d-label">WAITING</span><span class="d-val cyan">ATM Trigger</span></div>
+      <div class="d-row"><span class="d-label">FLIP TRUTH</span><span class="d-val">H4=BULL • 4/4 aligned</span></div>
+      <div class="d-row"><span class="d-label">CALL CONF</span><span class="d-val bull">75% (need 60%)</span></div>
+      <div class="d-bar"><div class="d-bar-fill" style="width:75%"></div></div>
+      <div class="d-row" style="margin-top:6px"><span class="d-label">STRIKE</span><span class="d-val">CALL 100.50 (ATM)</span></div>
+      <div class="d-row"><span class="d-label">EXPIRY</span><span class="d-val">15 minutes</span></div>
+      <div class="d-row"><span class="d-label">SNIPER</span><span class="d-val cyan">Watching...</span></div>
+    </div>
+  </div>
+
+  <div class="landing-scroll"><span></span></div>
+</div>
+
+<!-- ============ SALES SECTIONS ============ -->
+<section class="sales-section" id="problem">
+  <h2><span class="eyebrow">01 / THE PROBLEM</span>Why Most Signal-Following Fails</h2>
+  <p class="lede">Three structural problems that burn traders — and why Synthetic Indices change the playing field.</p>
+  <div class="problem-grid">
+    <div class="problem-card">
+      <div class="problem-icon">⏱️</div>
+      <h3>Latency & Survivorship Bias</h3>
+      <p>By the time a "BUY EURUSD" signal hits your Telegram, the edge has decayed. What you see are curated wins — losses are quietly omitted.</p>
+    </div>
+    <div class="problem-card">
+      <div class="problem-icon">🎲</div>
+      <h3>No Risk Context</h3>
+      <p>A signal tells you direction, not position size. Not stop-loss. Not whether it fits a $500 account or a $50,000 account.</p>
+    </div>
+    <div class="problem-card">
+      <div class="problem-icon">🕳️</div>
+      <h3>Zero Transparency</h3>
+      <p>You don't know if the "guru" is actually trading the signal. Black boxes hide bad math. Glassboxes expose it.</p>
+    </div>
+  </div>
+</section>
+
+<section class="sales-section" id="access">
+  <h2><span class="eyebrow">02 / ACCESS TIERS</span>Choose Your Level</h2>
+  <p class="lede">Transparent tiers. No hidden fees. Your capital stays yours.</p>
+  <div class="pricing-grid">
+    <div class="price-card">
+      <h3>📚 Free Masterclass</h3>
+      <div class="price">$0</div>
+      <div class="price-note">5-day demo arena • Password protected</div>
+      <ul class="price-features">
+        <li>Full instrument documentation</li>
+        <li>TRON signal guide</li>
+        <li>Position sizing philosophy</li>
+        <li>Cheat sheet downloads</li>
+        <li>Public Telegram channel</li>
+        <li>Live TRON stream viewing</li>
+      </ul>
+      <button class="l-btn l-btn-secondary" onclick="openGate()">🔒 Unlock</button>
+    </div>
+    <div class="price-card featured">
+      <h3>🎯 Affiliate Beta</h3>
+      <div class="price">$100</div>
+      <div class="price-note">Deposit to YOUR Deriv account • Not a fee</div>
+      <ul class="price-features">
+        <li>Everything in Free tier</li>
+        <li>TRON indicator on TradingView</li>
+        <li>1:1 setup call via Telegram</li>
+        <li>Private War Room access</li>
+        <li>Personal watchlist & alerts</li>
+        <li>Absolute Dollar Cheat Sheet</li>
+        <li>Direct signal notifications</li>
+      </ul>
+      <a href="https://t.me/+ANqhUQOF5_FiNTNk" target="_blank" class="l-btn l-btn-primary">Request Access →</a>
+    </div>
+    <div class="price-card">
+      <h3>🛠️ Non-Affiliate Beta</h3>
+      <div class="price">$49</div>
+      <div class="price-note">One-time • Beta phase • 20% off first 30</div>
+      <ul class="price-features">
+        <li>Everything in Affiliate tier</li>
+        <li>No affiliate link required</li>
+        <li>Use existing Deriv account</li>
+        <li>Test on any asset</li>
+        <li>War Room + Cheat Sheet</li>
+        <li>Valid 6-month beta phase</li>
+      </ul>
+      <a href="https://t.me/+ANqhUQOF5_FiNTNk" target="_blank" class="l-btn l-btn-secondary">Request Access →</a>
+    </div>
+  </div>
+</section>
+
+<!-- ============ MASTERCLASS CONTENT (GATED) ============ -->
+<div id="masterclassContent">
+<div class="shell">
+  <nav class="rail">
+    <div class="brand">TRON<span>ABSOLUTE DOLLAR MASTERCLASS</span></div>
+    <a href="#reality"><span class="num">01</span>Reality Check</a>
+    <a href="#multipliers"><span class="num">02</span>Multipliers</a>
+    <a href="#vanilla"><span class="num">03</span>Vanilla Options</a>
+    <a href="#risefall"><span class="num">04</span>Rise / Fall</a>
+    <a href="#dashboard"><span class="num">05</span>Reading TRON</a>
+    <a href="#sizing"><span class="num">06</span>Absolute Dollar</a>
+    <a href="#practice"><span class="num">07</span>Practice Framework</a>
+    <a href="#cheatsheet"><span class="num">08</span>Cheat Sheet</a>
+    <a href="/" style="margin-top:14px;opacity:0.8;">Live Command Center →</a>
+  </nav>
+
+  <main>
+    <!-- ============ HERO ============ -->
+    <section class="hero" style="border-bottom:none; padding-bottom:0;">
+      <div class="hero-tag">LIVE MASTERCLASS — BETA</div>
+      <h1>Learn to read the machine, <em>not the signal.</em></h1>
+      <p class="lede">A plain-language guide to Multipliers, Vanilla Options, and Rise/Fall on Deriv's synthetic indices — and to how TRON's own dashboard reads the market before it ever prints a signal.</p>
+      <div class="hero-meta">
+        <div><b>3</b>contract types covered</div>
+        <div><b>1</b>dashboard, fully documented</div>
+        <div><b>0</b>signals sold here</div>
+      </div>
+    </section>
+    <div class="ticker"><div class="ticker-track">
+      <span class="bull">CALL CONTINUATION</span><span>FRACTAL L1: BULL</span><span class="bear">FLIP PUT</span><span>H1 ANCHOR OK</span><span class="amp">REGIME SHIFT</span><span>CONF GATE 60%</span>
+      <span class="bull">CALL CONTINUATION</span><span>FRACTAL L1: BULL</span><span class="bear">FLIP PUT</span><span>H1 ANCHOR OK</span><span class="amp">REGIME SHIFT</span><span>CONF GATE 60%</span>
+    </div></div>
+
+    <!-- ============ 01 REALITY CHECK ============ -->
+    <section id="reality">
+      <h2><span class="eyebrow">01 / Start here</span>Why most signal-following fails</h2>
+      <p class="lede">If you've paid for a "VIP" signal group before and still lost money, the problem usually wasn't your discipline. It was the model.</p>
+
+      <h3>Latency</h3>
+      <p>By the time a signal reaches you in a chat group — typed, copied, forwarded — the price that generated it has often already moved. On fast synthetic indices, seconds matter. A signal you're reacting to is frequently a signal that's already stale.</p>
+
+      <h3>Survivorship bias</h3>
+      <p>Groups that post only their winning calls create an illusion of a higher win rate than actually exists. Without a visible, timestamped record of every call — wins and losses together — there's no way to verify an edge.</p>
+
+      <h3>No risk context</h3>
+      <p>"Buy here" without a stated stop-loss, position size, or invalidation point isn't a trading plan — it's a guess with a price attached. Most blown accounts trace back to this single gap, not to the underlying market being unbeatable.</p>
+
+      <div class="callout">
+        <span class="label">WHAT'S ACTUALLY DIFFERENT HERE</span>
+        Deriv's synthetic indices are algorithmically generated 24/7 and aren't driven by news events or liquidity gaps the way forex or equities are. That doesn't make them predictable — it makes their price action a clean, well-documented data series that a rules-based system like TRON can be built against without needing to guess at outside catalysts.
+      </div>
+
+      <p>Everything below is built to remove the two things that make signal groups fail: latency (you'll see exactly what generates a call, not just the call itself) and missing risk context (every instrument section states, in real numbers, what your maximum loss looks like before you ever place a trade).</p>
+    </section>
+
+    <!-- ============ 02 MULTIPLIERS ============ -->
+    <section id="multipliers">
+      <h2><span class="eyebrow">02 / Instrument</span>Multipliers</h2>
+      <p class="lede">Amplified exposure to a price move, with your maximum loss capped at your stake from the moment you open the trade.</p>
+
+      <div class="callout">
+        <span class="label">CONFIRMED FROM DERIV'S DOCUMENTATION</span>
+        Multipliers are <b>not</b> the same thing as a margin CFD, even though they achieve a similar amplified-exposure effect. With a standard leveraged CFD, losses can in principle exceed your deposited margin. With a Multiplier, Deriv's own stop-out mechanism automatically closes the position once your loss reaches your stake — you cannot lose more than what you put in. Multiplier values differ by asset and by the regulatory entity governing your account (up to roughly 100x on synthetic indices and crypto, and considerably higher on some forex pairs, subject to your jurisdiction).
+      </div>
+
+      <h3>How the mechanics actually work</h3>
+      <p>You choose a stake, a multiplier, and a direction (Up or Down). Your profit or loss is calculated as the percentage move in the underlying price, multiplied by your stake, multiplied by your chosen multiplier factor.</p>
+
+      <div class="worked">
+        <b>Worked example — $10 stake, 10x multiplier, Volatility 10 Index</b><br>
+        Underlying moves <b>+2%</b> in your favor →<br>
+        P&L = $10 stake × 10 multiplier × 2% = <span class="win">+$2.00</span><br><br>
+        Underlying moves <b>−5%</b> against you →<br>
+        P&L = $10 × 10 × −5% = <span class="loss">−$5.00</span> (auto stop-out triggers once loss reaches your $10 stake — you cannot lose more than that $10, regardless of how far price continues to move against you)
+      </div>
+
+      <h3>Risk-management features built into the contract</h3>
+      <table>
+        <tr><th>Feature</th><th>What it does</th></tr>
+        <tr><td>Stop-loss</td><td>Closes the position automatically at a loss level you define, before the full stake is at risk</td></tr>
+        <tr><td>Take-profit</td><td>Closes the position automatically once your target profit is reached</td></tr>
+        <tr><td>Deal cancellation</td><td>Lets you fully unwind the trade within a set window (commonly up to 1 hour) and reclaim your stake, for a small fee — available on volatility indices, not on Crash/Boom</td></tr>
+        <tr><td>Auto stop-out</td><td>Hard floor: the contract closes once your loss equals your stake, with no further downside possible</td></tr>
+      </table>
+      <p style="font-size:13px; color:var(--ink-dim);">Note: stop-loss and deal cancellation cannot both be active on the same contract at once — check current contract terms in Deriv's platform, as available combinations can change by asset.</p>
+
+      <h3>Rules TRON is built to respect</h3>
+      <ul>
+        <li>Never risk more than a small, fixed dollar amount per trade — regardless of account size (see Section 06)</li>
+        <li>A stop-loss is always set — the auto stop-out is a last-resort floor, not a substitute for an active stop</li>
+        <li>Take-profit targets are set at a positive risk-to-reward ratio relative to the stop, not arbitrarily</li>
+        <li>Multipliers are not scaled into mid-trade — the leverage is already applied; adding to a losing position compounds risk rather than averaging it down</li>
+      </ul>
+
+      <p style="font-size:13px; color:var(--ink-dim);">Sources: Deriv Academy, "Deriv multipliers: how they work" (academy.deriv.com); Deriv Blog, "Deriv multipliers guide for volatility trading" (blog.deriv.com).</p>
+    </section>
+
+    <!-- ============ 03 VANILLA OPTIONS ============ -->
+    <section id="vanilla">
+      <h2><span class="eyebrow">03 / Instrument</span>Vanilla Options</h2>
+      <p class="lede">You buy the right — not the obligation — to profit if price clears a strike level by expiry. Your maximum loss is fixed the moment you buy: it's the premium, and nothing more.</p>
+
+      <div class="callout">
+        <span class="label">CONFIRMED FROM DERIV'S DOCUMENTATION</span>
+        A Call profits when the final price at expiry is above the strike; a Put profits when it's below. The premium (your stake) is paid upfront and is your entire maximum loss — there is no stop-out needed because the risk is already capped by design. Payout is variable: it grows with the distance between the final price and the strike price, not a fixed percentage. You can also sell the contract back before expiry (up to 60 seconds prior) to realize its current value rather than holding to settlement.
+      </div>
+
+      <h3>Worked examples</h3>
+      <div class="worked">
+        <b>CALL — Strike 4,890.00, payout per point $1</b><br>
+        Price at expiry: 4,920.00 (above strike) →<br>
+        Payout = (4,920.00 − 4,890.00) × $1/point = <span class="win">$30.00</span> minus your premium paid<br><br>
+        <b>PUT — Strike 4,890.00, payout per point $1</b><br>
+        Price at expiry: 4,860.00 (below strike) →<br>
+        Payout = (4,890.00 − 4,860.00) × $1/point = <span class="win">$30.00</span> minus your premium paid<br><br>
+        If price finishes on the wrong side of the strike in either case → the option expires worthless, and your loss is exactly the premium you paid. <span class="loss">Nothing more, nothing less.</span>
+      </div>
+
+      <h3>Strike selection</h3>
+      <table>
+        <tr><th>Mode</th><th>What it means</th><th>Trade-off</th></tr>
+        <tr><td>ATM (at-the-money)</td><td>Strike set at the current price</td><td>Balanced probability and payout — the "neutral" starting point</td></tr>
+        <tr><td>ITM (in-the-money)</td><td>Strike already favorable relative to current price</td><td>Higher probability of finishing in-the-money, lower payout per point</td></tr>
+        <tr><td>OTM (out-of-the-money)</td><td>Strike requires a bigger move to become profitable</td><td>Lower probability, higher potential payout if it clears</td></tr>
+      </table>
+
+      <div class="callout">
+        <span class="label">WHAT DETERMINES THE PREMIUM YOU PAY</span>
+        Three things, per standard options pricing theory that Deriv's contracts are built on: the underlying's current price relative to the strike, the underlying's volatility, and time to expiry. More time and more volatility both generally mean a higher premium, because there's more opportunity for the price to move in your favor — and more opportunity for it to move against you.
+      </div>
+
+      <h3>Expiry — reading TRON's advisory formula</h3>
+      <p>TRON estimates a reasonable expiry window using a volatility-and-timeframe-based formula rather than a fixed default. This is TRON's own design logic, not a Deriv platform rule:</p>
+      <div class="worked">
+        Expiry = (ATR × RR_TP_Mult) ÷ ATR_per_bar × TF_Min × Regime_Adj<br><br>
+        <b>Example:</b> ATR 25.00, RR multiplier 1.5, ATR/bar 0.83 (30s chart), timeframe minutes 0.5, regime adjustment 0.75 (aligned/"sovereign" regime)<br>
+        = (25 × 1.5) ÷ 0.83 × 0.5 × 0.75<br>
+        = 45.18 × 0.5 × 0.75 ≈ <b>17 minutes</b> (clamped to a 2–30 minute working range)
+      </div>
+      <p style="font-size:13px; color:var(--ink-dim);">Sources: Deriv Academy, "Vanilla Options: A beginner's guide" (traders-academy.deriv.com); Deriv API docs (legacy-docs.deriv.com/docs/vanilla-options).</p>
+    </section>
+
+    <!-- ============ 04 RISE/FALL ============ -->
+    <section id="risefall">
+      <h2><span class="eyebrow">04 / Instrument</span>Rise / Fall</h2>
+      <p class="lede">The most straightforward of the three, and the one that deserves the most caution: a fixed-payout, all-or-nothing prediction on direction.</p>
+
+      <div class="callout risk">
+        <span class="label">RISK — READ THIS BEFORE THE MECHANICS</span>
+        Rise/Fall sits in Deriv's "Digital Options" family — the same broad category regulators like the US CFTC and SEC refer to as binary options, and which they've specifically flagged for elevated fraud and suitability concerns industry-wide. The structure itself is transparent on Deriv (fixed payout, disclosed upfront), but the contract type is inherently all-or-nothing: there is no partial loss, no stop-loss to soften a wrong call, and no path to reducing the loss once you're in the trade. It's available to fewer regions than Multipliers or Vanilla Options for exactly this reason.
+      </div>
+
+      <h3>How it works</h3>
+      <p>You predict whether the exit price will be higher (Call) or lower (Put) than the entry price at a fixed expiry. If correct, you receive your stake back plus a payout, typically quoted at 70–90% of stake depending on the asset and timing. If incorrect, you lose the full stake — there's no partial outcome.</p>
+
+      <div class="worked">
+        <b>$10 stake, CALL, 1-minute expiry</b><br>
+        Entry: 4,890.00 → Exit: 4,895.00 (higher) → <span class="win">WIN: +$7–9 (payout typically 70–90% of stake)</span><br>
+        Entry: 4,890.00 → Exit: 4,885.00 (lower) → <span class="loss">LOSE: full $10 stake</span>
+      </div>
+
+      <h3>Rise/Fall vs. Higher/Lower — a distinction worth knowing</h3>
+      <p>Rise/Fall compares the exit price to your <em>entry</em> spot. A related contract, Higher/Lower, compares the exit price to a <em>barrier</em> you set yourself — moving the barrier further from the current price increases the payout offered, but that higher payout directly reflects lower probability. As one applies-to-both-contracts rule of thumb: implied win probability ≈ 1 ÷ (1 + payout%). A 150% payout implies the market is pricing roughly a 40% chance of that outcome — treat a high advertised payout as a probability signal, not a bonus.</p>
+
+      <p style="font-size:13px; color:var(--ink-dim);">Sources: Deriv trading terms and conditions (deriv.com/terms-and-conditions/trading-terms); CFTC/SEC Investor Alert on Binary Options (cftc.gov); Deriv Trade Types documentation (deriv.com/trade/options).</p>
+    </section>
+
+    <!-- ============ COMPARISON STRIP ============ -->
+    <section style="padding-top:0;">
+      <h3 style="margin-top:0;">All three, side by side</h3>
+      <div class="compare-strip">
+        <div class="pill m"><h5>MULTIPLIERS</h5><p>Amplified exposure, loss capped at stake via auto stop-out. Pro-rata settlement — exit anytime.</p></div>
+        <div class="pill v"><h5>VANILLA OPTIONS</h5><p>Premium paid upfront is the entire max loss. Variable payout that scales with distance past the strike.</p></div>
+        <div class="pill r"><h5>RISE / FALL</h5><p>Fixed payout, all-or-nothing. Full stake at risk with no partial-loss outcome.</p></div>
+      </div>
+    </section>
+
+    <!-- ============ 05 DASHBOARD ============ -->
+    <section id="dashboard">
+      <h2><span class="eyebrow">05 / The system</span>Reading TRON, signal by signal</h2>
+      <p class="lede">This is what the dashboard is actually doing — documented plainly, not sold to you.</p>
+
+      <figure>
+        <img src="assets/dashboard-vanilla-2.png" alt="TRON Vanilla Options Agent dashboard on Volatility 10 Index">
+        <figcaption>TRON's Vanilla Options Agent panel, live on Volatility 10 Index — every row below is labeled from this exact layout.</figcaption>
+      </figure>
+
+      <h3>Market Intelligence panel</h3>
+      <div class="glossary-item">
+        <span class="tag neu">I AM</span>
+        <h4>Bias state + confidence %</h4>
+        <p>TRON's current directional read (bullish, bearish, or detecting/neutral) alongside a live confidence percentage. This isn't a signal by itself — it's the input the rest of the panel weighs against a threshold before anything fires.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag neu">WAITING</span>
+        <h4>Trigger condition</h4>
+        <p>States what specific condition still needs to be met before an entry qualifies — e.g. confidence crossing a threshold, or an ATM strike trigger. This is TRON showing its work rather than firing blind.</p>
+      </div>
+
+      <h3>Trend alignment stack</h3>
+      <div class="glossary-item">
+        <span class="tag amp">FLIP TRUTH / FRACTAL</span>
+        <h4>Multi-timeframe alignment check</h4>
+        <p>Reads whether higher and lower timeframes agree on direction (e.g. "H4=BEAR, 4/4 aligned"). A fractal read describes how consistent that bias is across the timeframe stack — the more levels agree, the higher the conviction TRON assigns to a move.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag neu">H1 ANCHOR / M15 FILTER / CHART EXEC</span>
+        <h4>Three-tier confirmation stack</h4>
+        <p>H1 sets the anchor bias (the higher-timeframe context), M15 filters that bias against medium-term structure, and CHART EXEC checks alignment on the execution timeframe itself. A signal only strengthens when these tiers agree; a "WARN" flag means one tier is out of step with the others.</p>
+      </div>
+
+      <h3>The confidence gate</h3>
+      <p>Every potential CALL or PUT entry is scored as a live confidence percentage against a fixed threshold (commonly 60% in the screenshots above). Below threshold, the dashboard shows "CONF OK, NO TRIG" — the setup exists, but TRON is deliberately withholding the entry until conviction clears the bar.</p>
+
+      <div class="gate-widget" id="gateWidget">
+        <div class="gate-row">
+          <div class="gate-label"><span class="side bull">CALL confidence</span><span>60% / need 60%</span></div>
+          <div class="gate-track"><div class="gate-fill bull" style="width:60%"></div><div class="gate-threshold" style="left:60%"></div></div>
+          <div class="gate-note">At threshold — this is the moment a trigger condition is met, not before it.</div>
+        </div>
+        <div class="gate-row">
+          <div class="gate-label"><span class="side bear">PUT confidence</span><span>30% / need 60%</span></div>
+          <div class="gate-track"><div class="gate-fill bear" style="width:30%"></div><div class="gate-threshold" style="left:60%"></div></div>
+          <div class="gate-note">Below threshold — dashboard shows "no trigger," even though a bearish read exists.</div>
+        </div>
+      </div>
+
+      <h3>What feeds the confidence score</h3>
+      <table>
+        <tr><th>Row</th><th>What it contributes</th></tr>
+        <tr><td>MTF</td><td>Multi-timeframe agreement — full, partial, or none</td></tr>
+        <tr><td>STRUCT</td><td>Market structure read (e.g. lower-highs/lower-lows vs. higher-highs/higher-lows)</td></tr>
+        <tr><td>RSI</td><td>Momentum condition relative to overbought/oversold context</td></tr>
+        <tr><td>VWAP</td><td>Price position relative to volume-weighted average price — a mean-reversion/trend filter</td></tr>
+        <tr><td>FIB</td><td>Fibonacci retracement/extension context, when active for the current setup</td></tr>
+        <tr><td>VP</td><td>Volume profile read — value area context around current price</td></tr>
+      </table>
+
+      <h3>Regime Intelligence block</h3>
+      <div class="glossary-item">
+        <span class="tag neu">STRENGTH / BAR COUNT</span>
+        <h4>How long the current regime has held</h4>
+        <p>A percentage strength score plus the number of bars the current bullish or bearish regime has persisted — a fresh 4-bar regime is read differently than one that's held for 60+ bars.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag neu">IV PROXY / DELTA</span>
+        <h4>Vanilla-specific context</h4>
+        <p>An implied-volatility proxy (annualized) and the delta reading for the current CALL/PUT strikes — delta here reflects roughly how closely the option's value is expected to track a one-point move in the underlying near that strike.</p>
+      </div>
+
+      <h3>On-chart labels</h3>
+      <div class="glossary-item">
+        <span class="tag bull">CALL ENTRY / CALL CONTINUATION</span>
+        <p>CALL ENTRY marks a fresh bullish trigger meeting the confidence gate; CALL CONTINUATION marks bars where an existing bullish read is still holding, without a new entry condition firing.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag bear">PUT ENTRY / PUT CONTINUATION</span>
+        <p>The bearish mirror of the above — a fresh gated trigger versus an ongoing bearish read.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag amp">FLIP CALL / FLIP PUT</span>
+        <p>Marks a regime reversal — the dominant bias flipping direction — with the specific strike and expiry TRON is tracking from that flip point.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag neu">LH / LL / HL / HH</span>
+        <p>Standard market-structure pivot labels: Lower High, Lower Low, Higher Low, Higher High — the swing points TRON's structure read is built from.</p>
+      </div>
+      <div class="glossary-item">
+        <span class="tag neu">TP1 / TP2 / TP3</span>
+        <p>Staged take-profit reference levels plotted from the active setup, giving a visual read on how far price has moved relative to planned exit zones.</p>
+      </div>
+
+      <figure>
+        <img src="assets/dashboard-vanilla-3.png" alt="TRON dashboard on Step Index showing PUT entries and confidence gates">
+        <figcaption>Step Index — PUT ENTRY sequence with confidence gate holding at 100% before triggering.</figcaption>
+      </figure>
+    </section>
+
+    <!-- ============ 06 ABSOLUTE DOLLAR ============ -->
+    <section id="sizing">
+      <h2><span class="eyebrow">06 / Philosophy</span>Absolute Dollar sizing</h2>
+      <p class="lede">Think in fixed dollars at risk per trade — not in percentages that quietly scale with a growing or shrinking account.</p>
+
+      <p>A "risk 2%" rule sounds disciplined, but it lets your dollar risk creep up silently as your account grows, and forces awkward micro-position sizing as it shrinks. Anchoring to a fixed dollar figure per trade keeps the decision simple and keeps losses bounded in terms you actually feel — dollars, not abstractions.</p>
+
+      <div class="grid3">
+        <div class="card"><h4>SMALL ACCOUNT</h4><div class="num">$50–150</div><p>Suggested fixed risk: $1–3 per trade</p></div>
+        <div class="card"><h4>GROWING ACCOUNT</h4><div class="num">$150–500</div><p>Suggested fixed risk: $3–8 per trade</p></div>
+        <div class="card"><h4>ESTABLISHED ACCOUNT</h4><div class="num">$500+</div><p>Suggested fixed risk: 1–2% reframed as a dollar figure, reviewed monthly</p></div>
+      </div>
+      <p style="font-size:13px; color:var(--ink-dim);">These are illustrative starting reference points, not prescriptions — your own risk tolerance and local financial circumstances should set the real number.</p>
+
+      <h3>How this maps across the three instruments</h3>
+      <ul>
+        <li><b>Multipliers:</b> the fixed dollar figure is your stake — stop-loss should trigger at or before that full amount, ideally well before, via an active stop rather than relying on auto stop-out</li>
+        <li><b>Vanilla Options:</b> the fixed dollar figure is your premium — since premium already equals max loss, sizing here is simply choosing a stake you're fully prepared to see go to zero</li>
+        <li><b>Rise/Fall:</b> the fixed dollar figure is your full stake, with no partial-loss buffer — size this smaller than the other two given the all-or-nothing structure</li>
+      </ul>
+
+      <h3>Trade journaling</h3>
+      <p>Every trade gets logged: instrument, confidence % at entry, dollar risk, outcome, and one honest line on what you'd do differently. This is what turns "I think I have an edge" into something you can actually check against your own numbers over time.</p>
+    </section>
+
+    <!-- ============ 07 PRACTICE FRAMEWORK ============ -->
+    <section id="practice">
+      <h2><span class="eyebrow">07 / On-ramp</span>The practice framework</h2>
+      <p class="lede">A demo-first path, on your own timeline — no payment required to complete it.</p>
+
+      <h3>Readiness checklist</h3>
+      <ul class="checklist">
+        <li>I can explain, in my own words, what each row of the TRON dashboard is doing</li>
+        <li>I've followed TRON's live-streamed signals on a demo account for at least 2–3 days</li>
+        <li>I've logged at least 10 demo trades in a journal, win and loss alike</li>
+        <li>I know my maximum possible loss on a given contract type before I enter it — not after</li>
+        <li>I have a fixed dollar risk figure decided before I place a live trade, not during</li>
+      </ul>
+
+      <div class="callout">
+        <span class="label">TRANSPARENT DISCLOSURE</span>
+        If you choose to open a live Deriv account through the referral link shared in the community, the operator earns a commission on that referral. This costs you nothing extra, and you're free to use your own existing Deriv account instead if you prefer. Nothing in this masterclass or the practice framework requires using that link.
+      </div>
+
+      <div class="callout risk">
+        <span class="label">NOT FINANCIAL ADVICE</span>
+        This masterclass and the TRON dashboard are educational tools. They do not constitute financial advice, and trading any of the instruments above carries a real risk of loss, including the full amount staked or deposited. Past performance of any signal or system does not guarantee future results.
+      </div>
+    </section>
+
+    <!-- ============ 08 CHEAT SHEET ============ -->
+    <section id="cheatsheet">
+      <h2><span class="eyebrow">08 / Reference</span>Quick reference cheat sheet</h2>
+      <table>
+        <tr><th>Instrument</th><th>Max loss</th><th>Payout</th><th>Stop-loss?</th><th>Typical duration</th></tr>
+        <tr><td>Multipliers</td><td>Capped at stake (auto stop-out)</td><td>Amplified, pro-rata to price move</td><td>Yes — active + auto floor</td><td>Anywhere from seconds to hours (open until closed)</td></tr>
+        <tr><td>Vanilla Options</td><td>Premium paid — fixed at entry</td><td>Variable, scales with distance past strike</td><td>N/A — risk is pre-capped by design</td><td>1 minute to 365 days (chosen at entry)</td></tr>
+        <tr><td>Rise / Fall</td><td>Full stake — all-or-nothing</td><td>Fixed, typically ~70–90% of stake</td><td>No — binary outcome only</td><td>Seconds to minutes, typically short</td></tr>
+      </table>
+      <p style="font-size:13px; color:var(--ink-dim);">Figures above are illustrative ranges based on Deriv's published documentation at time of writing — always confirm current terms on the live proposal ticket before trading, as payouts and limits vary by asset, account jurisdiction, and market conditions.</p>
+    </section>
+
+    <footer>
+      TRON is built and operated by Absolute Dollar. This page is an educational reference only — not financial advice.
+      <br>Sources referenced throughout: Deriv Academy (academy.deriv.com), Deriv API documentation (legacy-docs.deriv.com), Deriv trading terms (deriv.com/terms-and-conditions), CFTC/SEC Investor Alert on Binary Options (cftc.gov).
+    </footer>
+  </main>
+</div>
+
+
+</div><!-- /masterclassContent -->
+
+<script>
+// ============ PASSWORD GATE ============
+const VALID_KEYS = ['TRON2026','BETAACCESS','ABSOLUTE','WARROOM'];
+
+function openGate(){
+  document.getElementById('gateOverlay').classList.add('active');
+  document.getElementById('gateInput').focus();
+}
+function closeGate(){
+  document.getElementById('gateOverlay').classList.remove('active');
+  document.getElementById('gateError').style.display = 'none';
+  document.getElementById('gateInput').value = '';
+}
+function fillKey(key){
+  document.getElementById('gateInput').value = key;
+}
+function checkGate(){
+  const input = document.getElementById('gateInput').value.trim().toUpperCase();
+  if(VALID_KEYS.includes(input)){
+    closeGate();
+    const content = document.getElementById('masterclassContent');
+    content.style.display = 'block';
+    content.classList.add('unlocked');
+    content.scrollIntoView({behavior:'smooth',block:'start'});
+    // Update buttons
+    document.querySelectorAll('.l-btn-primary').forEach(function(btn){
+      if(btn.textContent.includes('Unlock')){
+        btn.textContent = '✓ Masterclass Unlocked';
+        btn.style.background = 'var(--bull)';
+      }
+    });
+  } else {
+    document.getElementById('gateError').style.display = 'block';
+    document.getElementById('gateInput').style.borderColor = 'var(--bear)';
+  }
+}
+document.getElementById('gateInput').addEventListener('keypress',function(e){if(e.key==='Enter')checkGate();});
+document.getElementById('gateOverlay').addEventListener('click',function(e){if(e.target===this)closeGate();});
+
+// ============ WALLPAPER ROTATION ============
+(function(){
+  const slides = document.querySelectorAll('.wallpaper-slide');
+  let current = 0;
+  setInterval(function(){
+    slides[current].classList.remove('active');
+    current = (current + 1) % slides.length;
+    slides[current].classList.add('active');
+  }, 8000);
+})();
+
+// ============ PARTICLES ============
+(function(){
+  const field = document.getElementById('particleField');
+  if(!field) return;
+  for(let i=0; i<40; i++){
+    const p = document.createElement('div');
+    p.className = 'particle';
+    p.style.left = Math.random() * 100 + '%';
+    p.style.animationDelay = Math.random() * 8 + 's';
+    p.style.animationDuration = (6 + Math.random() * 6) + 's';
+    p.style.width = (1 + Math.random() * 2) + 'px';
+    p.style.height = p.style.width;
+    field.appendChild(p);
+  }
+})();
+
+// ============ SCROLL REVEAL ============
+(function(){
+  const reveals = document.querySelectorAll('.reveal');
+  const observer = new IntersectionObserver(function(entries){
+    entries.forEach(function(entry){if(entry.isIntersecting) entry.target.classList.add('visible');});
+  }, {threshold: 0.1});
+  reveals.forEach(function(el){ observer.observe(el); });
+})();
+</script>
+</body>
+</html>
