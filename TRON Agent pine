@@ -1,0 +1,1964 @@
+//@version=6
+indicator("TRON — Absolute Dollar Agent", shorttitle="TRON", overlay=true,
+     max_lines_count=500, max_labels_count=500, max_boxes_count=500, max_polylines_count=100, max_bars_back=5000)
+
+// =========================================================================
+// TRON — ABSOLUTE DOLLAR AGENT
+// One script, one name. Internal revision notes below are for maintainers
+// only — TradingView's indicator list and every alert payload just say
+// "TRON", not a version string that needs tracking by the operator.
+//
+// Base detection engine credit: Kimi AI (VO-AGENT v2.1) — MTF trail,
+// market structure, RSI momentum, VWAP regime, fib bands, volume profile,
+// confidence engine, vanilla-options strike/expiry math.
+//
+// CHANGELOG (internal):
+//  - Fibonacci flip blocking, Episodic memory engine, Mode-aware label
+//    filtering, Memory-aware dashboard.
+//  - Fixed a stale-Fib-block bug: a single old bearish Fib confirmation
+//    could veto CALL flips indefinitely through a choppy Fib oscillation,
+//    even with VWAP and the MTF regime already bullish. The gate now
+//    clears the instant Fib itself reverses, and can be overridden when
+//    VWAP + an ALIGNED-or-better regime (sync_layers >= 3) both disagree
+//    with a still-armed block. Memory entries are now time-tagged with
+//    the bar they formed on.
+//  - Replaced the old Telegram-HTML alert builder with a single clean
+//    JSON payload matching the auto-trader's schema — that JSON is the
+//    one source of truth flowing to the dashboard, the auto-trader, and
+//    (via the server) Telegram. Signal families are mode-gated: Rise/Fall
+//    gets ATM/Continuation/Flip signals by default (Zone Sniper/Break
+//    opt-in via rf_include_zones); Multipliers and Vanilla Options get
+//    the full signal set. Regime Shift/BOS fire in every mode since
+//    they're risk warnings, not entries.
+//
+// PHILOSOPHY: Pine is the Deterministic Execution Spine. It DETECTS —
+// trend, structure, momentum, liquidity, confidence — and emits clean,
+// stateless, self-aware JSON signals on every bar a condition fires.
+// Pine does NOT track position state, P&L, scale-in counts, or "am I in
+// a trade" — that bookkeeping belongs to the external Cognitive Brain.
+// Every alert payload below carries the full architecture-state context
+// (trend alignment, structure, confidence breakdown, strike, expiry) so
+// the Brain can reconstruct *why* the signal fired without querying Pine.
+// =========================================================================
+
+// --- Group Constants ---
+const string g_mode = "0. Trading Mode"
+const string g_mtf  = "1. MTF Trail"
+const string g_ltf  = "2. Liquidity Trail & Zones"
+const string g_atm  = "3. ATM Bot (Primary Entry)"
+const string g_smc  = "4. Market Structure"
+const string g_rsi  = "5. RSI Momentum"
+const string g_vwap = "6. VWAP Regime"
+const string g_fib  = "7. Fib Bands"
+const string g_vp   = "8. Volume Profile"
+const string g_conf = "9. Confidence Engine"
+const string g_van  = "10. Vanilla Options Engine"
+const string g_exit = "11. Regime Exit"
+const string g_vis  = "12. Visual & Longevity"
+const string g_dash = "13. Cognitive Dashboard"
+const string g_alerts = "14. Alert Toggles"
+const string g_telegram = "15. Telegram Direct"
+// --- v3.2/v3.3 New Groups ---
+// NOTE: TradingView's native "Style" tab is reserved for its own auto-generated
+// plot color/width controls — a script cannot route arbitrary input.bool()
+// toggles into it. group= is the actual mechanism for organizing related
+// inputs into a named, collapsible section within the Inputs tab, which is
+// what's used below. Naming it "Style — Label Visibility" makes that section's
+// purpose read clearly even though it technically still lives in Inputs.
+const string g_fib_intel = "16. Fibonacci Intelligence"
+const string g_memory = "17. Episodic Memory"
+const string g_labels = "18. Style — Label Visibility"
+
+// =========================================================================
+// INPUTS
+// =========================================================================
+
+// --- 0. Trading Mode ---
+trade_mode = input.string("Vanilla Options", "Mode", options=["Vanilla Options", "Rise/Fall", "Perpetual Futures"], group=g_mode, tooltip="Vanilla Options = strike + expiry. Rise/Fall = direction + expiry only (no strike). Perpetual Futures = CFD / Multipliers mode (stake × leverage, no expiry).")
+mult_stake      = input.float(10.0, "Multiplier Stake ($)", minval=0.01, step=0.01, group=g_mode, tooltip="For Perpetual Futures / Multipliers mode: fixed stake per trade")
+mult_multiplier = input.int(100, "Leverage Multiplier (x)", minval=1, maxval=1000, group=g_mode, tooltip="For Perpetual Futures / Multipliers mode: leverage factor")
+
+// --- 1. MTF Trail ---
+ma_len    = input.int(55, "MA Length", minval=1, maxval=500, group=g_mtf)
+atr_len   = input.int(14, "ATR Length", minval=1, maxval=100, group=g_mtf)
+atr_mult  = input.float(1.25, "Trail Distance (ATR)", minval=0.5, maxval=8.0, step=0.25, group=g_mtf)
+
+// --- 2. Liquidity Trail & Zones ---
+swing_len      = input.int(14, "Swing Lookback", minval=2, maxval=30, group=g_ltf)
+show_zones     = input.bool(false, "Show Liquidity Zones", group=g_ltf)
+max_zones      = input.int(3, "Max Zones", minval=1, maxval=12, group=g_ltf)
+extend_bars    = input.int(50, "Extend Bars", minval=10, maxval=300, group=g_ltf)
+zone_atr_mult  = input.float(0.35, "Zone Thickness (ATR)", minval=0.05, maxval=2.0, step=0.05, group=g_ltf)
+keep_broken    = input.bool(true, "Keep Broken Zones", group=g_ltf)
+broken_opacity = input.int(88, "Broken Zone Fade", minval=0, maxval=100, group=g_ltf)
+
+// --- 3. ATM Bot ---
+a_buy  = input.float(3, "Buy Sensitivity", minval=0, group=g_atm)
+c_buy  = input.int(1, "Buy ATR Period", minval=0, group=g_atm)
+a_sell = input.float(3, "Sell Sensitivity", minval=0, group=g_atm)
+c_sell = input.int(1, "Sell ATR Period", minval=0, group=g_atm)
+
+// --- 4. Market Structure ---
+swingSize       = input.int(25, "Swing Size", minval=2, maxval=50, group=g_smc)
+bosConfType     = input.string("Candle Close", "BOS Confirmation", options=["Candle Close", "Wick"], group=g_smc)
+showStructLabels = input.bool(true, "Show Structure Labels", group=g_smc)
+showBOSlines    = input.bool(true, "Show BOS Lines", group=g_smc)
+
+// --- 5. RSI Momentum ---
+rsiLen          = input.int(14, "RSI Length", minval=1, maxval=50, group=g_rsi)
+rsi_ema_len     = input.int(5, "Momentum EMA Length", minval=1, maxval=50, group=g_rsi)
+pmom            = input.int(50, "Positive Above", minval=20, maxval=80, group=g_rsi)
+nmom            = input.int(50, "Negative Below", minval=20, maxval=80, group=g_rsi)
+sustain_momentum = input.bool(true, "Sustain Momentum", group=g_rsi)
+use_m5_confirm  = input.bool(true, "M5 RSI Confirmation", group=g_rsi)
+showRSIlabels   = input.bool(true, "Show RSI Labels", group=g_rsi)
+
+// --- 6. VWAP Regime ---
+enableRegimeFilter = input.bool(true, "Enable Regime Filter", group=g_vwap)
+requireVWAP     = input.bool(false, "Require VWAP Confirmation", group=g_vwap)
+requireFibTrend = input.bool(false, "Require Fib Trend Confirmation", group=g_vwap)
+prd             = input.int(75, "Swing Period", minval=2, group=g_vwap)
+baseAPT         = input.float(20, "Adaptive Tracking", minval=1, step=1, group=g_vwap)
+useAdapt        = input.bool(false, "Adapt by ATR", group=g_vwap)
+volBias_vwap    = input.float(10.0, "Volatility Bias", minval=0.1, step=0.1, group=g_vwap)
+S_vwap          = input.color(color.lime, "Uptrend Color", group=g_vwap)
+R_vwap          = input.color(color.red, "Downtrend Color", group=g_vwap)
+xx_vwap         = input.int(2, "Line Width", minval=1, group=g_vwap)
+filleshow       = input.bool(true, "Show RSI Background", group=g_vwap)
+
+// --- 7. Fib Bands ---
+src_fib         = input.source(hlc3, "Fib Source", group=g_fib)
+len_fib         = input.int(50, "Fib Length", minval=1, group=g_fib)
+atrLen_fib      = input.int(14, "Fib ATR Length", minval=1, group=g_fib)
+useATR_fib      = input.bool(true, "Fib Use ATR", group=g_fib)
+
+// --- 8. Volume Profile ---
+vpEnabled     = input.bool(true, "Enable Volume Profile", group=g_vp)
+vpSessionType = input.string('Daily', 'Session Type', options=['Tokyo', 'London', 'New York', 'Daily', 'Weekly', 'Monthly', 'Quarterly', 'Yearly'], group=g_vp)
+vpResolution  = input.int(30, 'Resolution', minval=5, group=g_vp)
+vpVAwidth     = input.int(70, 'Value Area Volume %', minval=1, maxval=100, group=g_vp)
+vpDisplayMode = input.string('Mode 2', 'Bar Mode', ['Mode 1', 'Mode 2', 'Mode 3'], group=g_vp)
+vpVolType     = input.string('Volume', 'Profile Data Type', options=['Volume', 'Open Interest'], group=g_vp)
+vpSmoothVol   = input.bool(false, 'Smooth Volume Data', group=g_vp)
+vpShowProfile = input.bool(true, 'Show Volume Profile', inline="vp1", group=g_vp)
+vpShowPOC     = input.bool(true, 'Show POC', inline="vp1", group=g_vp)
+vpShowVA      = input.bool(true, 'Show VAH/VAL', inline="vp2", group=g_vp)
+vpShowVAbox   = input.bool(false, 'Show Value Area Box', inline="vp2", group=g_vp)
+vpShowCurrent = input.bool(true, 'Show Live Zone', group=g_vp)
+vpShowLabels  = input.bool(false, 'Show Session Labels', group=g_vp)
+vpBullCol     = input.color(color.rgb(76, 175, 79, 50), 'Up Volume', group=g_vp)
+vpBearCol     = input.color(color.rgb(255, 82, 82, 50), 'Down Volume', group=g_vp)
+vpVAboxCol    = input.color(color.rgb(107, 159, 255, 90), 'Value Area Box', group=g_vp)
+vpPOCcolor    = input.color(color.red, 'POC Color', inline="vpc1", group=g_vp)
+vpPOCwidth    = input.int(1, 'POC Width', inline="vpc1", group=g_vp)
+vpVAHcolor    = input.color(color.aqua, 'VAH Color', inline="vpc2", group=g_vp)
+vpVAHwidth    = input.int(1, 'VAH Width', inline="vpc2", group=g_vp)
+vpVALcolor    = input.color(color.aqua, 'VAL Color', inline="vpc3", group=g_vp)
+vpVALwidth    = input.int(1, 'VAL Width', inline="vpc3", group=g_vp)
+
+// --- 9. Confidence Engine ---
+claw_mode       = input.string("Moderate", "Claw Mode", options=["Conservative", "Moderate", "Aggressive", "Custom"], group=g_conf, tooltip="Conservative=80%, Moderate=60%, Aggressive=40%, Custom=your threshold")
+custom_threshold = input.int(60, "Custom Threshold %", minval=0, maxval=100, group=g_conf)
+mtf_weight      = input.float(1.5, "MTF Weight", minval=0, maxval=3.0, step=0.25, group=g_conf)
+struct_weight   = input.float(1.0, "Structure Weight", minval=0, maxval=3.0, step=0.25, group=g_conf)
+rsi_weight      = input.float(1.0, "RSI Weight", minval=0, maxval=3.0, step=0.25, group=g_conf)
+vwap_weight     = input.float(1.0, "VWAP Weight", minval=0, maxval=3.0, step=0.25, group=g_conf)
+fib_weight      = input.float(0.5, "Fib Weight", minval=0, maxval=3.0, step=0.25, group=g_conf)
+vp_weight       = input.float(0.5, "Volume Profile Weight", minval=0, maxval=3.0, step=0.25, group=g_conf)
+
+// --- 10. Vanilla Options Engine ---
+strike_mode     = input.string("ATM", "Strike Selection", options=["ATM", "ITM", "OTM", "Dynamic"], group=g_van, tooltip="ATM = at current price. Dynamic: High conf=OTM, Med=ATM, Low=ITM")
+itm_mult        = input.float(0.5, "ITM Distance (ATR x)", minval=0.1, step=0.1, group=g_van)
+otm_mult        = input.float(1.0, "OTM Distance (ATR x)", minval=0.1, step=0.1, group=g_van)
+rr_tp_mult      = input.float(1.5, "RR TP Target (ATR x)", minval=0.5, step=0.25, group=g_van, tooltip="TP = entry ± (ATR x this mult). Expiry derived from how many bars at current ATR/bar velocity to reach TP.")
+rr_sl_mult      = input.float(1.0, "RR SL Distance (ATR x)", minval=0.25, step=0.25, group=g_van)
+min_expiry      = input.int(2, "Min Expiry (minutes)", minval=1, group=g_van)
+max_expiry      = input.int(30, "Max Expiry (minutes — scalp cap)", minval=1, group=g_van)
+show_strikes    = input.bool(true, "Show Strike Levels", group=g_van)
+show_expiry     = input.bool(true, "Show Expiry Labels", group=g_van)
+
+// --- 11. Regime Shift Detection (Brain decides if/how to act on these) ---
+exit_on_trail   = input.bool(true,  "Flag Trail Flip", group=g_exit)
+exit_on_vwap    = input.bool(true,  "Flag VWAP Regime Shift", group=g_exit)
+exit_on_fib     = input.bool(true,  "Flag Fib Regime Shift", group=g_exit)
+exit_on_struct  = input.bool(false, "Flag Structure Break", group=g_exit)
+spatial_filter  = input.bool(false, "Spatial Confluence Filter (entry near key level)", group=g_exit, tooltip="When ON, entries require price to be within 1.5 ATR of Trail or Volume POC. OFF = all confluent entries pass.")
+dedup_bars      = input.int(3, "Min Bars Between Same-Direction Entries", minval=1, maxval=20, group=g_exit)
+
+// --- 12. Visual & Longevity ---
+signal_length   = input.int(34, "Signal Smoothing", minval=1, maxval=200, group=g_vis)
+sma_signal      = input.bool(true, "Simple MA Signal", group=g_vis)
+lin_reg         = input.bool(false, "Use LinReg", group=g_vis)
+linreg_length   = input.int(11, "LinReg Length", minval=1, maxval=200, group=g_vis)
+showLongevity   = input.bool(false, "Show Longevity Zones", group=g_vis)
+len_z           = input.int(5, "Zone Length", group=g_vis)
+col_upper       = input.color(color.new(color.red, 75), "Upper Color", group=g_vis)
+col_lower       = input.color(color.new(color.green, 75), "Lower Color", group=g_vis)
+lab_pos         = input.string("LastBar", "Label Position", options=["Root", "LastBar"], group=g_vis)
+labelOffsetBars = input.int(10, "Label Offset", minval=10, maxval=500, group=g_vis)
+
+// --- 13. Cognitive Dashboard ---
+bull_color      = input.color(#00ff00, "Bull Color", group=g_dash)
+bear_color      = input.color(#ff0000, "Bear Color", group=g_dash)
+dashOn          = input.bool(true, "Show Dashboard", group=g_dash)
+dashColor       = input.color(color.new(#1e222d, 10), "Panel Background", group=g_dash)
+dashTextColor   = input.color(color.white, "Text Color", group=g_dash)
+panelPlacement  = input.string("Top-Right", "Placement", options=["Top-Right", "Top-Left", "Bottom-Right", "Bottom-Left", "Bottom-Center"], group=g_dash)
+
+// --- 14. Alert Toggles (Phase 1) ---
+alert_atm_entry    = input.bool(true, "ATM Entry Signals", group=g_alerts, tooltip="Primary CALL/PUT entries via ATM bot")
+alert_continuation = input.bool(true, "Continuation Signals", group=g_alerts, tooltip="Momentum continuation alerts")
+alert_bos          = input.bool(true, "Break of Structure", group=g_alerts, tooltip="Bullish/Bearish BOS alerts")
+alert_zone_sniper  = input.bool(true, "Zone Sniper (Retest)", group=g_alerts, tooltip="Liquidity zone retest entries")
+alert_zone_break   = input.bool(true, "Zone Break Momentum", group=g_alerts, tooltip="Zone breakout continuation")
+alert_trail_flip   = input.bool(true, "Trail Flip", group=g_alerts, tooltip="Chart trail direction change")
+alert_mtf_flip     = input.bool(true, "MTF Flip (M15/H1)", group=g_alerts, tooltip="Higher timeframe trail flips")
+alert_h4_flip      = input.bool(true, "H4 Sovereign Flip", group=g_alerts, tooltip="H4 regime change — highest authority")
+alert_regime_shift = input.bool(true, "Regime Shifts", group=g_alerts, tooltip="VWAP/Fib/Structure regime changes")
+// v3.4: Mode is now a hard filter, not just a display/math switch. Setting
+// Mode (group 0) to Rise/Fall, Multipliers, or Vanilla Options restricts
+// which signal FAMILIES are even eligible to fire an alert — the toggles
+// above still work as a second layer within whatever the mode allows.
+// Zone Sniper/Break are excluded from Rise/Fall by default since Rise/Fall
+// is pure direction+expiry and doesn't benefit from zone-retest nuance —
+// flip this on if you want them anyway.
+rf_include_zones = input.bool(false, "Rise/Fall: Also Allow Zone Sniper/Break", group=g_alerts, tooltip="OFF by default — Rise/Fall alerts stay to ATM entries, continuations, and trail/MTF/H4 flips only. Turn on to also allow Zone Sniper and Zone Break alerts while in Rise/Fall mode.")
+
+// --- 15. Signal ID (v3.4: Telegram formatting now happens server-side from the JSON payload — see buildSignalJSON) ---
+signal_id_tag      = input.string("TRON", "Signal ID Tag", group=g_telegram, tooltip="Prefix for signal tracking IDs, included in every JSON payload as signal_id")
+
+// --- 16. Intelligent Gating & Memory (v3.2, fixed in v3.3) ---
+fib_flip_block   = input.bool(true, "Block Opposing Flips After Fib Confirmation", group=g_fib_intel, tooltip="Once Fib confirms bull/bear, block opposite-direction flips for N bars (or until VWAP+Regime override — see below)")
+fib_block_bars   = input.int(5, "Block Duration (bars)", minval=1, maxval=20, group=g_fib_intel, tooltip="Safety-cap timer. In v3.3 the block also clears instantly the moment Fib itself reverses, so this timer mostly matters while Fib is still genuinely confirming the opposing direction.")
+fib_intelligent_override = input.bool(true, "Allow VWAP + Regime to Override Stale Fib Block", group=g_fib_intel, tooltip="If Fib is still blocking a flip but current VWAP and the multi-timeframe regime (ALIGNED or better, 3+/4 synced) both agree with the flip direction, override the block instead of waiting out the timer. OFF = pure timer-based block (old v3.2 behavior — this is the setting to flip back if you ever want to compare against the original).")
+// Episodic memory
+enable_memory    = input.bool(true, "Enable Regime Memory", group=g_memory, tooltip="Track win/loss per regime quality to adapt confidence")
+memory_lookback  = input.int(20, "Memory Window (signals)", minval=5, maxval=50, group=g_memory)
+memory_boost     = input.float(0.15, "Memory Boost Factor", minval=0.0, maxval=0.5, step=0.05, group=g_memory, tooltip="How much to adjust threshold based on memory")
+// Label visibility toggles
+clean_chart      = input.bool(false, "🧹 Clean Chart Mode", group=g_labels, tooltip="Hide ALL labels — trail and structure only")
+show_entry_labels = input.bool(true, "Entry Labels (ATM/Sniper)", group=g_labels)
+show_cont_labels  = input.bool(true, "Continuation Labels", group=g_labels)
+show_flip_labels  = input.bool(true, "Flip Labels (Trail/MTF/H4)", group=g_labels)
+show_regime_labels = input.bool(true, "Regime Shift Labels", group=g_labels)
+show_sniper_labels = input.bool(true, "Sniper Labels", group=g_labels)
+show_break_labels  = input.bool(true, "Zone Break Labels", group=g_labels)
+
+// =========================================================================
+// STEP 1: VOLUME PROFILE ENGINE
+// =========================================================================
+var int vp_zoneStart = 0
+int vp_lookback = bar_index - vp_zoneStart
+var bool vp_activeZone = false
+var vp_vpGreen = array.new_float(vpResolution, 0)
+var vp_vpRed = array.new_float(vpResolution, 0)
+var vp_zoneBounds = array.new_float(vpResolution, 0)
+var float[] vp_ltfOpen = array.new_float(0)
+var float[] vp_ltfClose = array.new_float(0)
+var float[] vp_ltfHigh = array.new_float(0)
+var float[] vp_ltfLow = array.new_float(0)
+var float[] vp_ltfVolume = array.new_float(0)
+
+string userSymbol = syminfo.prefix + ":" + syminfo.ticker
+string openInterestTicker = str.format("{0}_OI", userSymbol)
+string timeframe_oi = syminfo.type == "futures" and timeframe.isintraday ? "1D" : timeframe.period
+deltaOi = request.security(openInterestTicker, timeframe_oi, close - close[1], ignore_invalid_symbol=true)
+
+vp_vol() =>
+    out = vpSmoothVol ? ta.ema(volume, 5) : volume
+    if vpVolType == 'Open Interest'
+        out := deltaOi
+    out
+
+[vp_dO, vp_dC, vp_dH, vp_dL, vp_dV] = request.security_lower_tf(syminfo.tickerid, '', [open, close, high, low, vp_vol()])
+
+vp_resetProfile(bool enable) =>
+    if enable
+        array.fill(vp_vpGreen, 0)
+        array.fill(vp_vpRed, 0)
+        array.clear(vp_ltfOpen)
+        array.clear(vp_ltfHigh)
+        array.clear(vp_ltfLow)
+        array.clear(vp_ltfClose)
+        array.clear(vp_ltfVolume)
+
+vp_profHigh = ta.highest(high, vp_lookback + 1)[1]
+vp_profLow  = ta.lowest(low, vp_lookback + 1)[1]
+
+vp_get_vol(float y11, float y12, float y21, float y22, float height, float vol) =>
+    nz(math.max(math.min(math.max(y11, y12), math.max(y21, y22)) - math.max(math.min(y11, y12), math.min(y21, y22)), 0) * vol / height)
+
+vp_profileAdd(float o, float h, float l, float c, float v, float g) =>
+    for i = 0 to array.size(vp_vpGreen) - 1
+        zoneTop = array.get(vp_zoneBounds, i)
+        zoneBot = zoneTop - g
+        body_top = math.max(c, o)
+        body_bot = math.min(c, o)
+        itsgreen = c >= o
+        topwick = h - body_top
+        bottomwick = body_bot - l
+        body = body_top - body_bot
+        bodyvol = body * v / (2 * topwick + 2 * bottomwick + body)
+        topwickvol = 2 * topwick * v / (2 * topwick + 2 * bottomwick + body)
+        bottomwickvol = 2 * bottomwick * v / (2 * topwick + 2 * bottomwick + body)
+        if vpVolType == 'Volume'
+            array.set(vp_vpGreen, i, array.get(vp_vpGreen, i) + (itsgreen ? vp_get_vol(zoneBot, zoneTop, body_bot, body_top, body, bodyvol) : 0) + vp_get_vol(zoneBot, zoneTop, body_top, h, topwick, topwickvol) / 2 + vp_get_vol(zoneBot, zoneTop, body_bot, l, bottomwick, bottomwickvol) / 2)
+            array.set(vp_vpRed, i, array.get(vp_vpRed, i) + (itsgreen ? 0 : vp_get_vol(zoneBot, zoneTop, body_bot, body_top, body, bodyvol)) + vp_get_vol(zoneBot, zoneTop, body_top, h, topwick, topwickvol) / 2 + vp_get_vol(zoneBot, zoneTop, body_bot, l, bottomwick, bottomwickvol) / 2)
+        else if vpVolType == 'Open Interest'
+            if v > 0
+                array.set(vp_vpGreen, i, array.get(vp_vpGreen, i) + vp_get_vol(zoneBot, zoneTop, body_bot, body_top, body, v))
+            if v < 0
+                array.set(vp_vpRed, i, array.get(vp_vpRed, i) + vp_get_vol(zoneBot, zoneTop, body_bot, body_top, body, -v))
+
+vp_calcSession(bool update) =>
+    array.fill(vp_vpGreen, 0)
+    array.fill(vp_vpRed, 0)
+    if bar_index > vp_lookback and update
+        gap = (vp_profHigh - vp_profLow) / vpResolution
+        for i = 0 to vpResolution - 1
+            array.set(vp_zoneBounds, i, vp_profHigh - gap * i)
+        if array.size(vp_ltfOpen) > 0
+            for j = 0 to array.size(vp_ltfOpen) - 1
+                vp_profileAdd(array.get(vp_ltfOpen, j), array.get(vp_ltfHigh, j), array.get(vp_ltfLow, j), array.get(vp_ltfClose, j), array.get(vp_ltfVolume, j), gap)
+
+vp_pocLevel() =>
+    float maxVol = 0
+    int levelInd = 0
+    for i = 0 to array.size(vp_vpRed) - 1
+        if array.get(vp_vpRed, i) + array.get(vp_vpGreen, i) > maxVol
+            maxVol := array.get(vp_vpRed, i) + array.get(vp_vpGreen, i)
+            levelInd := i
+    float outLevel = na
+    if levelInd != array.size(vp_vpRed) - 1
+        outLevel := array.get(vp_zoneBounds, levelInd) - (array.get(vp_zoneBounds, levelInd) - array.get(vp_zoneBounds, levelInd + 1)) / 2
+    outLevel
+
+vp_valueLevels(float poc) =>
+    float gap = (vp_profHigh - vp_profLow) / vpResolution
+    float volSum = array.sum(vp_vpRed) + array.sum(vp_vpGreen)
+    float volCnt = 0
+    float vah = vp_profHigh
+    float val = vp_profLow
+    int pocInd = 0
+    for i = 0 to array.size(vp_zoneBounds) - 2
+        if array.get(vp_zoneBounds, i) >= poc and array.get(vp_zoneBounds, i + 1) < poc
+            pocInd := i
+    volCnt += array.get(vp_vpRed, pocInd) + array.get(vp_vpGreen, pocInd)
+    for i = 1 to array.size(vp_vpRed)
+        if pocInd + i >= 0 and pocInd + i < array.size(vp_vpRed)
+            volCnt += array.get(vp_vpRed, pocInd + i) + array.get(vp_vpGreen, pocInd + i)
+            if volCnt >= volSum * (vpVAwidth / 100)
+                break
+            else
+                val := array.get(vp_zoneBounds, pocInd + i) - gap
+        if pocInd - i >= 0 and pocInd - i < array.size(vp_vpRed)
+            volCnt += array.get(vp_vpRed, pocInd - i) + array.get(vp_vpGreen, pocInd - i)
+            if volCnt >= volSum * (vpVAwidth / 100)
+                break
+            else
+                vah := array.get(vp_zoneBounds, pocInd - i)
+    result = array.new<float>(2)
+    array.set(result, 0, val)
+    array.set(result, 1, vah)
+    result
+
+vp_drawNewZone(bool update) =>
+    if bar_index > vp_lookback and update and array.sum(vp_vpGreen) + array.sum(vp_vpRed) > 0 and vpEnabled
+        gap = (vp_profHigh - vp_profLow) / vpResolution
+        float leftMax = bar_index[vp_lookback]
+        float rightMax = bar_index[int(vp_lookback / 1.4)]
+        float rightMaxVol = array.max(vp_vpGreen) + array.max(vp_vpRed)
+        float buffer = gap / 10
+        if vpShowLabels
+            label.new((bar_index - 1 + int(leftMax)) / 2, vp_profHigh, vpSessionType, color=color.rgb(0, 0, 0, 100), textcolor=chart.fg_color)
+        if vpShowProfile
+            for i = 0 to array.size(vp_vpRed) - 1
+                greenEnd = int(leftMax + (rightMax - leftMax) * (array.get(vp_vpGreen, i) / rightMaxVol))
+                redEnd = int(greenEnd + (rightMax - leftMax) * (array.get(vp_vpRed, i) / rightMaxVol))
+                if vpDisplayMode == 'Mode 2'
+                    box.new(int(leftMax), array.get(vp_zoneBounds, i) - buffer, greenEnd, array.get(vp_zoneBounds, i) - gap + buffer, bgcolor=vpBullCol, border_width=0)
+                    box.new(greenEnd, array.get(vp_zoneBounds, i) - buffer, redEnd, array.get(vp_zoneBounds, i) - gap + buffer, bgcolor=vpBearCol, border_width=0)
+                else if vpDisplayMode == 'Mode 1'
+                    box.new(int(leftMax), array.get(vp_zoneBounds, i) - buffer, greenEnd, array.get(vp_zoneBounds, i) - gap + buffer, bgcolor=vpBullCol, border_width=0)
+                else
+                    box.new(int(leftMax), array.get(vp_zoneBounds, i) - buffer, greenEnd, array.get(vp_zoneBounds, i) - gap + buffer, bgcolor=vpBullCol, border_width=0)
+                    box.new(int(leftMax) - redEnd + greenEnd, array.get(vp_zoneBounds, i) - buffer, int(leftMax), array.get(vp_zoneBounds, i) - gap + buffer, bgcolor=vpBearCol, border_width=0)
+        poc = vp_pocLevel()
+        vaLevels = vp_valueLevels(poc)
+        val = array.get(vaLevels, 0)
+        vah = array.get(vaLevels, 1)
+        if vpShowPOC
+            line.new(int(leftMax), poc, bar_index - 1, poc, color=vpPOCcolor, width=vpPOCwidth)
+        if vpShowVA
+            line.new(int(leftMax), vah, bar_index - 1, vah, color=vpVAHcolor, width=vpVAHwidth)
+            line.new(int(leftMax), val, bar_index - 1, val, color=vpVALcolor, width=vpVALwidth)
+        if vpShowVAbox
+            box.new(int(leftMax), vah, bar_index - 1, val, border_color=color.rgb(54, 58, 69, 100), bgcolor=vpVAboxCol)
+
+vp_updateIntra(array<float> o, array<float> h, array<float> l, array<float> c, array<float> v) =>
+    if array.size(o) > 0
+        for i = 0 to array.size(o) - 1
+            array.push(vp_ltfOpen, array.get(o, i))
+            array.push(vp_ltfHigh, array.get(h, i))
+            array.push(vp_ltfLow, array.get(l, i))
+            array.push(vp_ltfClose, array.get(c, i))
+            array.push(vp_ltfVolume, array.get(v, i))
+
+vp_utcHour = hour(time(timeframe.period, '0000-2400', 'GMT'), 'GMT')
+vp_newDaily = dayofweek != dayofweek[1]
+vp_newWeekly = weekofyear != weekofyear[1]
+vp_newMonthly = dayofmonth != dayofmonth[1] + 1 and dayofmonth != dayofmonth[1]
+vp_newYearly = year != year[1]
+vp_newQuarterly = month != month[1] and (month - 1) % 3 == 0
+vp_newSession = switch vpSessionType
+    'Tokyo'    => vp_utcHour != vp_utcHour[1] + 1 and vp_utcHour != vp_utcHour[1]
+    'London'   => vp_utcHour >= 7 and vp_utcHour[1] < 7
+    'New York' => vp_utcHour >= 13 and vp_utcHour[1] < 13
+    'Daily'    => vp_newDaily
+    'Weekly'   => vp_newWeekly
+    'Monthly'  => vp_newMonthly
+    'Yearly'   => vp_newYearly
+    'Quarterly'=> vp_newQuarterly
+    => vp_newDaily
+vp_zoneEnd = switch vpSessionType
+    'Tokyo'    => vp_utcHour >= 9 and vp_utcHour[1] < 9
+    'London'   => vp_utcHour >= 16 and vp_utcHour[1] < 16
+    'New York' => vp_utcHour >= 22 and vp_utcHour[1] < 22
+    'Daily'    => vp_newDaily
+    'Weekly'   => vp_newWeekly
+    'Monthly'  => vp_newMonthly
+    'Yearly'   => vp_newYearly
+    'Quarterly'=> vp_newQuarterly
+    => vp_newDaily
+
+if vpEnabled
+    vp_calcSession(vp_zoneEnd or (barstate.islast and vpShowCurrent))
+    vp_drawNewZone(vp_zoneEnd)
+    vp_resetProfile(vp_newSession)
+    vp_updateIntra(vp_dO, vp_dH, vp_dL, vp_dC, vp_dV)
+    if vp_zoneEnd
+        vp_activeZone := false
+    if vp_newSession
+        vp_zoneStart := bar_index
+        vp_activeZone := true
+
+vp_currentPOC = vpEnabled ? vp_pocLevel() : na
+vp_vaLevels   = vpEnabled and not na(vp_currentPOC) ? vp_valueLevels(vp_currentPOC) : array.new<float>(2, na)
+vp_currentVAL = array.get(vp_vaLevels, 0)
+vp_currentVAH = array.get(vp_vaLevels, 1)
+vp_strength   = vpEnabled and not na(vp_currentPOC) ? (close > vp_currentVAH ? "ABOVE VAH" : close < vp_currentVAL ? "BELOW VAL" : "IN VALUE") : "—"
+bool vp_bullish_conf = vpEnabled and not na(vp_currentVAL) and close > vp_currentVAL
+bool vp_bearish_conf = vpEnabled and not na(vp_currentVAH) and close < vp_currentVAH
+
+// =========================================================================
+// STEP 2: MTF TRAIL ENGINE
+// =========================================================================
+calcLiqTrail(mlen, alen, amult) =>
+    float t_atr = ta.atr(alen)
+    float t_ma  = ta.ema(close, mlen)
+    float raw_up = t_ma - t_atr * amult
+    float raw_dn = t_ma + t_atr * amult
+    int t_trend = 1
+    float t_trail = na
+    if barstate.isfirst
+        t_trend := close > t_ma ? 1 : -1
+        t_trail := close > t_ma ? raw_up : raw_dn
+    else
+        int prev_trend = nz(t_trend[1], 1)
+        float prev_trail = nz(t_trail[1], close)
+        if prev_trend == 1
+            t_trail := math.max(raw_up, prev_trail)
+            t_trend := close < t_trail ? -1 : 1
+            if close < t_trail
+                t_trail := raw_dn
+        else
+            t_trail := math.min(raw_dn, prev_trail)
+            t_trend := close > t_trail ? 1 : -1
+            if close > t_trail
+                t_trail := raw_up
+    [t_trend, t_trail]
+
+[ltf_trend, ltf_trail] = calcLiqTrail(ma_len, atr_len, atr_mult)
+[m5_trend,  m5_trail]  = request.security(syminfo.tickerid, "5",   calcLiqTrail(ma_len, atr_len, atr_mult))
+[m15_trend, m15_trail] = request.security(syminfo.tickerid, "15",  calcLiqTrail(ma_len, atr_len, atr_mult))
+[h1_trend,  h1_trail]  = request.security(syminfo.tickerid, "60",  calcLiqTrail(ma_len, atr_len, atr_mult))
+[h4_trend,  h4_trail]  = request.security(syminfo.tickerid, "240", calcLiqTrail(ma_len, atr_len, atr_mult))
+
+mtf_bullish = m15_trend == 1 and h1_trend == 1
+mtf_bearish = m15_trend == -1 and h1_trend == -1
+
+// =========================================================================
+// STEP 3: MARKET STRUCTURE (SMC)
+// =========================================================================
+pivHi = ta.pivothigh(high, swingSize, swingSize)
+pivLo = ta.pivotlow(low,   swingSize, swingSize)
+
+var float prevHigh      = na
+var float prevLow       = na
+var int   prevHighIndex = na
+var int   prevLowIndex  = na
+var bool  highActive    = false
+var bool  lowActive     = false
+var int   structBias    = 0
+
+bool hh = false
+bool lh = false
+bool hl = false
+bool ll = false
+
+if not na(pivHi)
+    if na(prevHigh) or pivHi >= prevHigh
+        hh := true
+        structBias := 1
+    else
+        lh := true
+        structBias := -1
+    prevHigh := pivHi
+    highActive := true
+    prevHighIndex := bar_index - swingSize
+
+if not na(pivLo)
+    if na(prevLow) or pivLo >= prevLow
+        hl := true
+        if structBias != -1
+            structBias := 1
+    else
+        ll := true
+        structBias := -1
+    prevLow := pivLo
+    lowActive := true
+    prevLowIndex := bar_index - swingSize
+
+bool highBroken = false
+bool lowBroken  = false
+float highSrc = bosConfType == 'Candle Close' ? close : high
+float lowSrc  = bosConfType == 'Candle Close' ? close : low
+
+if highSrc > prevHigh and highActive
+    highBroken := true
+    highActive := false
+if lowSrc < prevLow and lowActive
+    lowBroken := true
+    lowActive := false
+
+bool bullBOS = highBroken and structBias == 1
+bool bearBOS = lowBroken  and structBias == -1
+
+if showStructLabels
+    if hh
+        label.new(bar_index - swingSize, pivHi, "HH", style=label.style_label_down, color=color.new(bull_color, 30), textcolor=color.white, size=size.tiny)
+    if lh
+        label.new(bar_index - swingSize, pivHi, "LH", style=label.style_label_down, color=color.new(bear_color, 30), textcolor=color.white, size=size.tiny)
+    if hl
+        label.new(bar_index - swingSize, pivLo, "HL", style=label.style_label_up, color=color.new(bull_color, 30), textcolor=color.white, size=size.tiny)
+    if ll
+        label.new(bar_index - swingSize, pivLo, "LL", style=label.style_label_up, color=color.new(bear_color, 30), textcolor=color.white, size=size.tiny)
+
+if showBOSlines
+    if bullBOS and not na(prevHighIndex) and not na(prevHigh)
+        line.new(prevHighIndex, prevHigh, bar_index, prevHigh, color=color.new(bull_color, 20), width=2, style=line.style_solid)
+    if bearBOS and not na(prevLowIndex) and not na(prevLow)
+        line.new(prevLowIndex, prevLow, bar_index, prevLow, color=color.new(bear_color, 20), width=2, style=line.style_solid)
+
+string structLabel = structBias == 1 ? "BULL" : structBias == -1 ? "BEAR" : "NEUT"
+
+// =========================================================================
+// STEP 4: LIQUIDITY ZONES
+// =========================================================================
+float atr_zone = ta.atr(atr_len)
+float ph = ta.pivothigh(high, swing_len, swing_len)
+float pl = ta.pivotlow(low,   swing_len, swing_len)
+
+color trend_col = ltf_trend == 1 ? bull_color : bear_color
+
+type LiquidityZone
+    float top
+    float bot
+    float price
+    bool  is_high
+    bool  broken
+    bool  retested
+    int   born_bar
+    int   break_bar
+    box   bx
+    label lb
+
+var LiquidityZone[] zones = array.new<LiquidityZone>()
+
+zone_fill_color(bool is_h, bool is_brkn) =>
+    is_brkn ? color.new(is_h ? bear_color : bull_color, broken_opacity) : color.new(is_h ? bear_color : bull_color, 84)
+
+zone_border_color(bool is_h, bool is_brkn) =>
+    is_brkn ? color.new(is_h ? bear_color : bull_color, 35) : color.new(is_h ? bear_color : bull_color, 20)
+
+zone_label_text(bool is_h, bool is_brkn, float p) =>
+    (is_h ? "H-LIQ" : "L-LIQ") + (is_brkn ? " • Broken" : "") + "  " + str.tostring(p, "#.##")
+
+delete_zone(LiquidityZone z) =>
+    box.delete(z.bx)
+    label.delete(z.lb)
+
+add_zone(float p, bool is_h) =>
+    float pad = math.max(atr_zone * zone_atr_mult, syminfo.mintick)
+    float t = is_h ? p : p + pad
+    float b = is_h ? p - pad : p
+    if zones.size() >= max_zones
+        delete_zone(zones.shift())
+    box bx = box.new(bar_index - swing_len, t, bar_index + extend_bars, b, bgcolor=zone_fill_color(is_h, false), border_color=zone_border_color(is_h, false), border_width=1)
+    label lb = label.new(bar_index + extend_bars, p, zone_label_text(is_h, false, p), color=color.new(color.black, 100), textcolor=is_h ? bear_color : bull_color, style=label.style_label_left, size=size.small)
+    zones.push(LiquidityZone.new(t, b, p, is_h, false, false, bar_index - swing_len, na, bx, lb))
+
+if show_zones
+    if not na(ph)
+        add_zone(ph, true)
+    if not na(pl)
+        add_zone(pl, false)
+
+var bool bull_break_signal  = false
+var bool bear_break_signal  = false
+var bool bull_retest_signal = false
+var bool bear_retest_signal = false
+bull_break_signal  := false
+bear_break_signal  := false
+bull_retest_signal := false
+bear_retest_signal := false
+
+if zones.size() > 0
+    int i = zones.size() - 1
+    while i >= 0
+        LiquidityZone z = zones.get(i)
+        z.bx.set_right(bar_index + extend_bars)
+        z.lb.set_x(bar_index + extend_bars)
+        z.lb.set_y(z.price)
+        if not z.broken
+            bool bull_brk = z.is_high and close > z.top
+            bool bear_brk = not z.is_high and close < z.bot
+            if bull_brk or bear_brk
+                z.broken := true
+                z.break_bar := bar_index
+                z.bx.set_bgcolor(zone_fill_color(z.is_high, true))
+                z.bx.set_border_color(zone_border_color(z.is_high, true))
+                z.lb.set_text(zone_label_text(z.is_high, true, z.price))
+                if bull_brk
+                    bull_break_signal := true
+                if bear_brk
+                    bear_break_signal := true
+        if z.broken and not z.retested and not na(z.break_bar)
+            bool b_ret = z.is_high and low <= z.top and high >= z.bot and close >= z.top
+            bool s_ret = not z.is_high and high >= z.bot and low <= z.top and close <= z.bot
+            if b_ret
+                z.retested := true
+                bull_retest_signal := true
+                z.lb.set_text("H-LIQ • Retested  " + str.tostring(z.price, "#.##"))
+                z.bx.set_border_width(2)
+            if s_ret
+                z.retested := true
+                bear_retest_signal := true
+                z.lb.set_text("L-LIQ • Retested  " + str.tostring(z.price, "#.##"))
+                z.bx.set_border_width(2)
+        if z.broken and not keep_broken
+            delete_zone(z)
+            zones.remove(i)
+        else
+            zones.set(i, z)
+        i -= 1
+
+bool zone_bull_confl = bull_break_signal or bull_retest_signal
+bool zone_bear_confl = bear_break_signal or bear_retest_signal
+
+// =========================================================================
+// STEP 5: ATM BOT (PRIMARY ENTRY TRIGGER)
+// =========================================================================
+buyEnabled  = c_buy > 0 and a_buy > 0
+sellEnabled = c_sell > 0 and a_sell > 0
+
+src_buy   = close
+ema_buy   = ta.ema(src_buy, 1)
+atr_buy   = buyEnabled ? ta.atr(c_buy) : na
+nLoss_buy = buyEnabled ? a_buy * atr_buy : na
+var float trail_buy = na
+if buyEnabled
+    if na(trail_buy[1])
+        trail_buy := src_buy - nLoss_buy
+    else
+        if src_buy > trail_buy[1] and src_buy[1] > trail_buy[1]
+            trail_buy := math.max(trail_buy[1], src_buy - nLoss_buy)
+        else if src_buy < trail_buy[1] and src_buy[1] < trail_buy[1]
+            trail_buy := math.min(trail_buy[1], src_buy + nLoss_buy)
+        else
+            trail_buy := src_buy > trail_buy[1] ? src_buy - nLoss_buy : src_buy + nLoss_buy
+else
+    trail_buy := na
+
+src_sell   = close
+ema_sell   = ta.ema(src_sell, 1)
+atr_sell   = sellEnabled ? ta.atr(c_sell) : na
+nLoss_sell = sellEnabled ? a_sell * atr_sell : na
+var float trail_sell = na
+if sellEnabled
+    if na(trail_sell[1])
+        trail_sell := src_sell + nLoss_sell
+    else
+        if src_sell > trail_sell[1] and src_sell[1] > trail_sell[1]
+            trail_sell := math.max(trail_sell[1], src_sell - nLoss_sell)
+        else if src_sell < trail_sell[1] and src_sell[1] < trail_sell[1]
+            trail_sell := math.min(trail_sell[1], src_sell + nLoss_sell)
+        else
+            trail_sell := src_sell > trail_sell[1] ? src_sell - nLoss_sell : src_sell + nLoss_sell
+else
+    trail_sell := na
+
+above_buy_cross  = ta.crossover(ema_buy, trail_buy)
+below_sell_cross = ta.crossover(trail_sell, ema_sell)
+ATM_buy_signal    = buyEnabled and src_buy > trail_buy and above_buy_cross and barstate.isconfirmed
+ATM_sell_signal   = sellEnabled and src_sell < trail_sell and below_sell_cross and barstate.isconfirmed
+
+// =========================================================================
+// STEP 6: ENHANCED RSI MOMENTUM
+// =========================================================================
+rsi = ta.rsi(close, rsiLen)
+ema5_close  = ta.ema(close, rsi_ema_len)
+change_ema5 = ta.change(ema5_close)
+p_mom       = rsi[1] < pmom and rsi > pmom and rsi > nmom and change_ema5 > 0
+n_mom       = rsi < nmom and change_ema5 < 0
+
+var bool positive = false
+var bool negative = false
+
+p_sustain = sustain_momentum and positive[1] and rsi > pmom and change_ema5 > 0
+n_sustain = sustain_momentum and negative[1] and rsi < nmom and change_ema5 < 0
+
+if p_mom or p_sustain
+    positive := true
+    negative := false
+if n_mom or n_sustain
+    positive := false
+    negative := true
+
+rsi_m5      = request.security(syminfo.tickerid, "5", ta.rsi(close, rsiLen))
+ema_m5      = request.security(syminfo.tickerid, "5", ta.ema(close, rsi_ema_len))
+m5_bull_mom = ta.change(ema_m5) > 0
+m5_bear_mom = ta.change(ema_m5) < 0
+
+p_mom_m5 = rsi_m5[1] < pmom and rsi_m5 > pmom and rsi_m5 > nmom and m5_bull_mom
+n_mom_m5 = rsi_m5 < nmom and m5_bear_mom
+
+var bool positive_m5 = false
+var bool negative_m5 = false
+if p_mom_m5
+    positive_m5 := true
+    negative_m5 := false
+if n_mom_m5
+    positive_m5 := false
+    negative_m5 := true
+
+pcondition  = positive and not positive[1] and (positive_m5 or (rsi_m5 > nmom and m5_bull_mom))
+ncondition2 = negative and not negative[1] and (negative_m5 or (rsi_m5 < pmom and m5_bear_mom))
+
+smartBull     = rsi > pmom and change_ema5 > 0 and (not use_m5_confirm or (rsi_m5 > pmom and m5_bull_mom))
+smartBear     = rsi < nmom and change_ema5 < 0 and (not use_m5_confirm or (rsi_m5 < nmom and m5_bear_mom))
+newSmartBull  = smartBull and not smartBull[1]
+newSmartBear  = smartBear and not smartBear[1]
+
+rsi_high_val = filleshow ? ta.ema(high, 5) : float(na)
+rsi_low_val  = filleshow ? ta.ema(low, 10) : float(na)
+a_rsi = plot(rsi_high_val, display=display.none)
+b_rsi = plot(rsi_low_val,  display=display.none)
+fill(a_rsi, b_rsi, color=positive ? color.new(color.green, 62) : color.new(color.red, 66))
+
+plotshape(showRSIlabels and pcondition,  title="RSI+",  style=shape.labelup,   color=color.new(color.green, 62), location=location.belowbar, size=size.tiny, text="Bull📈", textcolor=color.white)
+plotshape(showRSIlabels and ncondition2, title="RSI-",  style=shape.labeldown, color=color.new(color.red, 66),   location=location.abovebar, size=size.tiny, text="Bear📉", textcolor=color.white)
+
+// =========================================================================
+// STEP 7: VWAP ANCHOR (REGIME TRUTH)
+// =========================================================================
+b = bar_index
+var float vw_ph = na
+var float vw_pl = na
+var int   vw_phL = b
+var int   vw_plL = b
+var int   lastSwing = 0
+vw_ph  := ta.highestbars(high, prd) == 0 ? high : vw_ph
+vw_pl  := ta.lowestbars(low, prd) == 0 ? low : vw_pl
+vw_phL := ta.highestbars(high, prd) == 0 ? b : vw_phL
+vw_plL := ta.lowestbars(low, prd) == 0 ? b : vw_plL
+dir_vwap = vw_phL > vw_plL ? 1 : -1
+atrLen_vwap = 50
+atr_vwap = ta.atr(atrLen_vwap)
+atrAvg   = ta.rma(atr_vwap, atrLen_vwap)
+ratio_vwap = atrAvg > 0 ? atr_vwap / atrAvg : 1.0
+aptRaw    = useAdapt ? baseAPT / math.pow(ratio_vwap, volBias_vwap) : baseAPT
+aptClamped = math.max(5.0, math.min(300.0, aptRaw))
+aptSeries = math.round(aptClamped)
+
+alphaFromAPT(apt) =>
+    decay = math.exp(-math.log(2.0) / math.max(1.0, apt))
+    1.0 - decay
+
+var float p_vwap = hlc3 * volume
+var float vol_vwap = volume
+type dataPoints
+    array<chart.point> points
+    polyline poly = na
+var vwap_data = dataPoints.new(array.new<chart.point>())
+
+if dir_vwap != dir_vwap[1]
+    x_vwap  = dir_vwap > 0 ? vw_plL : vw_phL
+    y_vwap  = dir_vwap > 0 ? vw_pl : vw_ph
+    loc_vwap = dir_vwap > 0 ? label.style_label_up : label.style_label_down
+    col_vwap = dir_vwap > 0 ? color.green : color.red
+    txt_vwap = dir_vwap > 0 ? "BULL" : "BEAR"
+    label.new(x_vwap, y_vwap, text=txt_vwap, style=loc_vwap, color=color.new(col_vwap, 0), textcolor=color.white, size=size.small)
+    lastSwing := dir_vwap > 0 ? 1 : -1
+    barsback = b - x_vwap
+    p_vwap   := y_vwap * volume[barsback]
+    vol_vwap := volume[barsback]
+    vwap_data.poly.delete()
+    polyline.new(vwap_data.points, false, false, line_color=dir_vwap < 0 ? R_vwap : S_vwap, line_width=xx_vwap)
+    vwap_data.points.clear()
+    for i = barsback to 0 by 1
+        apt_i = aptSeries[i]
+        alpha = alphaFromAPT(apt_i)
+        pxv = hlc3[i] * volume[i]
+        v_i = volume[i]
+        p_vwap   := (1.0 - alpha) * p_vwap + alpha * pxv
+        vol_vwap := (1.0 - alpha) * vol_vwap + alpha * v_i
+        vappe = vol_vwap > 0 ? p_vwap / vol_vwap : na
+        vwap_data.points.push(chart.point.from_index(b - i, vappe))
+    vwap_data.poly := polyline.new(vwap_data.points, false, false, line_color=dir_vwap < 0 ? R_vwap : S_vwap, line_width=xx_vwap)
+else
+    apt_0 = aptSeries
+    alpha = alphaFromAPT(apt_0)
+    pxv = hlc3 * volume
+    v0  = volume
+    p_vwap   := (1.0 - alpha) * p_vwap + alpha * pxv
+    vol_vwap := (1.0 - alpha) * vol_vwap + alpha * v0
+    vap = vol_vwap > 0 ? p_vwap / vol_vwap : na
+    vwap_data.poly.delete()
+    vwap_data.points.push(chart.point.from_index(b, vap))
+    vwap_data.poly := polyline.new(vwap_data.points, false, false, line_color=dir_vwap > 0 ? R_vwap : S_vwap, line_width=xx_vwap)
+
+vwapBullish = lastSwing == 1
+vwapBearish = lastSwing == -1
+
+// =========================================================================
+// STEP 8: FIB BANDS
+// =========================================================================
+basis   = ta.ema(ta.ema(src_fib, len_fib), len_fib)
+vol_fib = useATR_fib ? ta.atr(atrLen_fib) : ta.stdev(src_fib, len_fib)
+var int trend_fib = 0
+trend_fib := basis > basis[1] ? 1 : basis < basis[1] ? -1 : nz(trend_fib[1])
+fibBullish = trend_fib == 1
+fibBearish = trend_fib == -1
+
+u1_v = trend_fib == -1 ? basis + vol_fib * 0.618 : na
+u4_v = trend_fib == -1 ? basis + vol_fib * 2.618 : na
+l1_v = trend_fib == 1  ? basis - vol_fib * 0.618 : na
+l4_v = trend_fib == 1  ? basis - vol_fib * 2.618 : na
+plot_u1 = plot(u1_v, color=color.new(color.red, 60), style=plot.style_linebr)
+plot_u4 = plot(u4_v, color=color.new(color.red, 30), style=plot.style_linebr)
+plot_l1 = plot(l1_v, color=color.new(color.green, 60), style=plot.style_linebr)
+plot_l4 = plot(l4_v, color=color.new(color.green, 30), style=plot.style_linebr)
+fill(plot_u1, plot_u4, color=color.new(color.red, 85))
+fill(plot_l1, plot_l4, color=color.new(color.green, 85))
+
+// =========================================================================
+// STEP 9: SIGNAL SMOOTHING
+// =========================================================================
+_bclose = lin_reg ? ta.linreg(close, linreg_length, 0) : close
+signal  = sma_signal ? ta.sma(_bclose, signal_length) : ta.ema(_bclose, signal_length)
+
+// =========================================================================
+// STEP 10: CONFLUENCE ENGINE
+// =========================================================================
+bool trail_allows_long  = ltf_trend == 1
+bool trail_allows_short = ltf_trend == -1
+
+bool mtf_bull_conf = m15_trend == 1 and h1_trend == 1
+bool mtf_bear_conf = m15_trend == -1 and h1_trend == -1
+bool mtf_partial_bull = m15_trend == 1 or h1_trend == 1
+bool mtf_partial_bear = m15_trend == -1 or h1_trend == -1
+
+bool struct_bull_conf = structBias == 1
+bool struct_bear_conf = structBias == -1
+
+bool rsi_bull_conf = positive
+bool rsi_bear_conf = negative
+
+bool vwap_bull_conf = vwapBullish
+bool vwap_bear_conf = vwapBearish
+
+bool fib_bull_conf = fibBullish
+bool fib_bear_conf = fibBearish
+
+// --- Compute Confidence Score ---
+float bull_score = 0.0
+float bull_max   = 0.0
+float bear_score = 0.0
+float bear_max   = 0.0
+
+bull_score += mtf_bull_conf ? mtf_weight : mtf_partial_bull ? mtf_weight * 0.4 : 0
+bull_max   += mtf_weight
+bear_score += mtf_bear_conf ? mtf_weight : mtf_partial_bear ? mtf_weight * 0.4 : 0
+bear_max   += mtf_weight
+
+bull_score += struct_bull_conf ? struct_weight : 0
+bull_max   += struct_weight
+bear_score += struct_bear_conf ? struct_weight : 0
+bear_max   += struct_weight
+
+bull_score += rsi_bull_conf ? rsi_weight : 0
+bull_max   += rsi_weight
+bear_score += rsi_bear_conf ? rsi_weight : 0
+bear_max   += rsi_weight
+
+bull_score += vwap_bull_conf ? vwap_weight : 0
+bull_max   += vwap_weight
+bear_score += vwap_bear_conf ? vwap_weight : 0
+bear_max   += vwap_weight
+
+if requireFibTrend
+    bull_score += fib_bull_conf ? fib_weight : 0
+    bull_max   += fib_weight
+    bear_score += fib_bear_conf ? fib_weight : 0
+    bear_max   += fib_weight
+
+if vpEnabled
+    bull_score += vp_bullish_conf ? vp_weight : 0
+    bull_max   += vp_weight
+    bear_score += vp_bearish_conf ? vp_weight : 0
+    bear_max   += vp_weight
+
+float bull_conf_pct = bull_max > 0 ? (bull_score / bull_max) * 100 : 0
+float bear_conf_pct = bear_max > 0 ? (bear_score / bear_max) * 100 : 0
+
+int conf_threshold = switch claw_mode
+    "Conservative" => 80
+    "Moderate"     => 60
+    "Aggressive"   => 40
+    "Custom"       => custom_threshold
+    => 60
+
+bool bull_conf_pass = bull_conf_pct >= conf_threshold
+bool bear_conf_pass = bear_conf_pct >= conf_threshold
+
+// =========================================================================
+// STEP 11: STRIKE PRICE ENGINE (VANILLA OPTIONS ONLY — Phase 2)
+// =========================================================================
+float current_atr = ta.atr(atr_len)
+
+// Call strikes — computed only when needed
+float call_strike_atm = trade_mode == "Vanilla Options" ? close : na
+float call_strike_itm = trade_mode == "Vanilla Options" ? close - (current_atr * itm_mult) : na
+float call_strike_otm = trade_mode == "Vanilla Options" ? close + (current_atr * otm_mult) : na
+
+// Put strikes
+float put_strike_atm = trade_mode == "Vanilla Options" ? close : na
+float put_strike_itm = trade_mode == "Vanilla Options" ? close + (current_atr * itm_mult) : na
+float put_strike_otm = trade_mode == "Vanilla Options" ? close - (current_atr * otm_mult) : na
+
+// Dynamic selection
+float call_strike = na
+float put_strike = na
+
+if trade_mode == "Vanilla Options"
+    if strike_mode == "ATM"
+        call_strike := call_strike_atm
+        put_strike := put_strike_atm
+    else if strike_mode == "ITM"
+        call_strike := call_strike_itm
+        put_strike := put_strike_itm
+    else if strike_mode == "OTM"
+        call_strike := call_strike_otm
+        put_strike := put_strike_otm
+    else if strike_mode == "Dynamic"
+        call_strike := bull_conf_pct >= 85 and mtf_bull_conf ? call_strike_otm : bull_conf_pct >= 70 ? call_strike_atm : call_strike_itm
+        put_strike := bear_conf_pct >= 85 and mtf_bear_conf ? put_strike_otm : bear_conf_pct >= 70 ? put_strike_atm : put_strike_itm
+
+// =========================================================================
+// STEP 11b: REGIME STRENGTH (replaces binary flip with scored 0-100 value)
+// =========================================================================
+// Consecutive bars in current trail direction — momentum continuity score
+var int regime_bar_count = 0
+regime_bar_count := ltf_trend == ltf_trend[1] ? regime_bar_count + 1 : 1
+
+// Distance from price to trail, normalized to ATR — how "committed" the regime is
+float trail_distance_atr = (close - ltf_trail) / math.max(current_atr, syminfo.mintick)
+float regime_strength_raw = math.min(math.abs(trail_distance_atr) * 25 + regime_bar_count * 2, 100.0)
+float regime_strength = ltf_trend == 1 ? regime_strength_raw : ltf_trend == -1 ? -regime_strength_raw : 0.0
+
+// Nested regime detection: H4/H1/M15 alignment gives 4 levels
+int sync_layers = (h4_trend == ltf_trend ? 1 : 0) + (h1_trend == ltf_trend ? 1 : 0) + (m15_trend == ltf_trend ? 1 : 0) + (m5_trend == ltf_trend ? 1 : 0)
+string regime_quality = sync_layers >= 4 ? "SOVEREIGN" : sync_layers >= 3 ? "ALIGNED" : sync_layers >= 2 ? "MIXED" : "OPPOSED"
+
+// =========================================================================
+// STEP 12: RR-BASED EXPIRY ADVISOR (scalping-optimised)
+// =========================================================================
+// Philosophy: expiry = time for price to travel from entry to TP at current
+// ATR-per-bar velocity. Keeps scalp expiries tight and volatility-aware.
+float tf_min       = timeframe.in_seconds(timeframe.period) / 60.0
+float atr_per_bar  = math.max(current_atr, syminfo.mintick)
+float tp_distance  = atr_per_bar * rr_tp_mult
+float bars_to_tp   = tp_distance / atr_per_bar
+// Regime tailwind: strong aligned regime → shorter expiry (momentum carries price faster)
+float regime_adj   = sync_layers >= 3 ? 0.75 : sync_layers >= 2 ? 1.0 : 1.3
+int rec_expiry_raw = int(math.round(bars_to_tp * tf_min * regime_adj))
+int rec_expiry     = trade_mode == "Perpetual Futures" ? na : math.max(min_expiry, math.min(max_expiry, rec_expiry_raw))
+
+// RR levels (asset-agnostic ATR-based, used in alert and dashboard)
+float rr_ratio     = rr_tp_mult / rr_sl_mult
+
+// =========================================================================
+// STEP 12b: IMPLIED VOLATILITY PROXY + DELTA APPROXIMATION (VANILLA ONLY)
+// =========================================================================
+// IV proxy: annualise ATR-based historical vol (ATR/price × sqrt(bars/year))
+float bars_per_year = trade_mode == "Vanilla Options" ? 252.0 * (1440.0 / math.max(tf_min, 1.0)) : na
+float iv_proxy      = trade_mode == "Vanilla Options" ? (current_atr / close) * math.sqrt(bars_per_year) : na
+
+// Approximate delta for current strike vs ATM using simplified Black-Scholes d1:
+// delta ≈ 0.5 + 0.4 × (ITM/OTM offset / (IV × sqrt(T)))
+// T = expiry as fraction of year
+float T_years       = trade_mode == "Vanilla Options" ? (rec_expiry / 60.0) / (252.0 * 6.5) : na
+float call_d1       = trade_mode == "Vanilla Options" ? (math.log(close / math.max(call_strike, syminfo.mintick)) + 0.5 * iv_proxy * iv_proxy * T_years) / math.max(iv_proxy * math.sqrt(T_years), 0.0001) : na
+float put_d1        = trade_mode == "Vanilla Options" ? (math.log(close / math.max(put_strike,  syminfo.mintick)) + 0.5 * iv_proxy * iv_proxy * T_years) / math.max(iv_proxy * math.sqrt(T_years), 0.0001) : na
+float call_delta    = trade_mode == "Vanilla Options" ? math.max(0.01, math.min(0.99, 0.5 + 0.4 * call_d1)) : na
+float put_delta     = trade_mode == "Vanilla Options" ? math.max(0.01, math.min(0.99, 0.5 - 0.4 * put_d1)) : na
+
+// =========================================================================
+// STEP 12c: EPISODIC MEMORY — Regime-quality win-rate tracking (v3.2,
+// time-tagged in v3.3)
+// =========================================================================
+// Lightweight "memory" using Pine arrays. Tracks last N signals per regime
+// quality (SOVEREIGN, ALIGNED, MIXED, OPPOSED) and whether they were
+// profitable at TP1. Adjusts confidence threshold dynamically. v3.3 adds a
+// parallel bar-index array per regime quality so every memory sample is
+// tagged with when it formed — the dashboard/Telegram payload can then show
+// how fresh (or stale) the intelligence backing a decision actually is,
+// instead of a bare win-rate number with no sense of recency.
+// =========================================================================
+var float[] mem_sovereign = array.new_float(0)
+var float[] mem_aligned   = array.new_float(0)
+var float[] mem_mixed     = array.new_float(0)
+var float[] mem_opposed   = array.new_float(0)
+var int[] mem_sovereign_bar = array.new_int(0)
+var int[] mem_aligned_bar   = array.new_int(0)
+var int[] mem_mixed_bar     = array.new_int(0)
+var int[] mem_opposed_bar   = array.new_int(0)
+
+// Helper: add P&L result to appropriate regime memory, tagged with the bar it formed on
+memoryAdd(string qual, float pnl) =>
+    float val = pnl >= 0 ? 1.0 : 0.0
+    if qual == "SOVEREIGN"
+        array.push(mem_sovereign, val)
+        array.push(mem_sovereign_bar, bar_index)
+        if array.size(mem_sovereign) > memory_lookback
+            array.shift(mem_sovereign)
+            array.shift(mem_sovereign_bar)
+    else if qual == "ALIGNED"
+        array.push(mem_aligned, val)
+        array.push(mem_aligned_bar, bar_index)
+        if array.size(mem_aligned) > memory_lookback
+            array.shift(mem_aligned)
+            array.shift(mem_aligned_bar)
+    else if qual == "MIXED"
+        array.push(mem_mixed, val)
+        array.push(mem_mixed_bar, bar_index)
+        if array.size(mem_mixed) > memory_lookback
+            array.shift(mem_mixed)
+            array.shift(mem_mixed_bar)
+    else
+        array.push(mem_opposed, val)
+        array.push(mem_opposed_bar, bar_index)
+        if array.size(mem_opposed) > memory_lookback
+            array.shift(mem_opposed)
+            array.shift(mem_opposed_bar)
+
+// Helper: get win rate for current regime quality
+memoryWinRate(string qual) =>
+    float rate = 0.5  // neutral prior
+    if qual == "SOVEREIGN" and array.size(mem_sovereign) > 0
+        rate := array.avg(mem_sovereign)
+    else if qual == "ALIGNED" and array.size(mem_aligned) > 0
+        rate := array.avg(mem_aligned)
+    else if qual == "MIXED" and array.size(mem_mixed) > 0
+        rate := array.avg(mem_mixed)
+    else if qual == "OPPOSED" and array.size(mem_opposed) > 0
+        rate := array.avg(mem_opposed)
+    rate
+
+// Helper (v3.3): bars since the most recent memory sample for this regime
+// quality — "how fresh is this intelligence" for the dashboard/Telegram payload
+memoryFreshness(string qual) =>
+    int lastBar = na
+    if qual == "SOVEREIGN" and array.size(mem_sovereign_bar) > 0
+        lastBar := array.get(mem_sovereign_bar, array.size(mem_sovereign_bar) - 1)
+    else if qual == "ALIGNED" and array.size(mem_aligned_bar) > 0
+        lastBar := array.get(mem_aligned_bar, array.size(mem_aligned_bar) - 1)
+    else if qual == "MIXED" and array.size(mem_mixed_bar) > 0
+        lastBar := array.get(mem_mixed_bar, array.size(mem_mixed_bar) - 1)
+    else if qual == "OPPOSED" and array.size(mem_opposed_bar) > 0
+        lastBar := array.get(mem_opposed_bar, array.size(mem_opposed_bar) - 1)
+    na(lastBar) ? na : bar_index - lastBar
+
+// Dynamic threshold adjustment
+float mem_adjusted_threshold = conf_threshold
+if enable_memory
+    float wr = memoryWinRate(regime_quality)
+    // If regime quality has >60% win rate, lower threshold (easier entry)
+    // If <40%, raise threshold (harder entry)
+    float adjustment = (wr - 0.5) * 2.0 * memory_boost * 100.0
+    mem_adjusted_threshold := math.max(30, math.min(90, conf_threshold - adjustment))
+
+// Memory entry tracking vars (updated in Step 13 after entry detection)
+var float mem_entry_price = na
+var string mem_entry_qual = ""
+var string mem_entry_bias = ""
+
+// Check if TP1 or SL hit since last entry (runs every bar using persisted vars)
+if not na(mem_entry_price) and not na(mem_entry_qual)
+    float call_tp1_check = mem_entry_price + current_atr * rr_tp_mult
+    float put_tp1_check = mem_entry_price - current_atr * rr_tp_mult
+    float sl_check_call = mem_entry_price - current_atr * rr_sl_mult
+    float sl_check_put = mem_entry_price + current_atr * rr_sl_mult
+    bool tp1_hit = mem_entry_bias == "CALL" ? high >= call_tp1_check : low <= put_tp1_check
+    bool sl_hit = mem_entry_bias == "CALL" ? low <= sl_check_call : high >= sl_check_put
+    if tp1_hit or sl_hit
+        memoryAdd(mem_entry_qual, tp1_hit ? 1.0 : -1.0)
+        mem_entry_price := na  // reset after recording
+
+// =========================================================================
+// STEP 13: STATELESS SIGNAL DETECTION (no position tracking — Brain's job)
+// =========================================================================
+bool trig_call_ATM = ATM_buy_signal
+bool trig_put_ATM  = ATM_sell_signal
+bool trig_call_smart = newSmartBull and barstate.isconfirmed
+bool trig_put_smart  = newSmartBear and barstate.isconfirmed
+
+bool gated_call_ATM = trig_call_ATM and trail_allows_long
+bool gated_put_ATM  = trig_put_ATM  and trail_allows_short
+bool gated_call_smart = trig_call_smart and trail_allows_long
+bool gated_put_smart  = trig_put_smart  and trail_allows_short
+
+// --- Spatial Confluence Quality Filter (optional, default OFF) ---
+// When enabled: requires price within 1.5 ATR of trail level or Volume POC.
+// Wider than 0.5 ATR so momentum breakouts still qualify.
+// Default OFF — all confluent entries pass. Enable to reduce dead-space entries.
+float atr_zone_width = current_atr * 1.5
+bool near_trail      = math.abs(close - ltf_trail) <= atr_zone_width
+bool near_poc        = vpEnabled and not na(vp_currentPOC) and math.abs(close - vp_currentPOC) <= atr_zone_width
+bool spatial_quality = not spatial_filter or near_trail or near_poc
+
+// --- Signal Deduplication ring buffer (last 3 entry bar indices per direction) ---
+var int call_bar_a = -999
+var int call_bar_b = -999
+var int call_bar_c = -999
+var int put_bar_a  = -999
+var int put_bar_b  = -999
+var int put_bar_c  = -999
+bool call_too_soon = (bar_index - call_bar_a) < dedup_bars or (bar_index - call_bar_b) < dedup_bars or (bar_index - call_bar_c) < dedup_bars
+bool put_too_soon  = (bar_index - put_bar_a)  < dedup_bars or (bar_index - put_bar_b)  < dedup_bars or (bar_index - put_bar_c)  < dedup_bars
+
+// Primary entry detection — pure confluence, zero position awareness
+bool final_call_entry = gated_call_ATM and bull_conf_pass and spatial_quality and not call_too_soon
+bool final_put_entry  = gated_put_ATM  and bear_conf_pass and spatial_quality and not put_too_soon
+
+if final_call_entry
+    call_bar_c := call_bar_b
+    call_bar_b := call_bar_a
+    call_bar_a := bar_index
+if final_put_entry
+    put_bar_c := put_bar_b
+    put_bar_b := put_bar_a
+    put_bar_a := bar_index
+
+// Continuation — intentionally NOT deduplicated. Brain decides: new entry or scale.
+bool continuation_call = gated_call_smart
+bool continuation_put  = gated_put_smart
+
+// Trail flip — single-bar pulse (chart timeframe)
+bool flip_bull = ltf_trend == 1  and ltf_trend[1] == -1
+bool flip_bear = ltf_trend == -1 and ltf_trend[1] == 1
+
+// MTF trail flips — each higher-TF flip is a sniper-tier event
+bool flip_m5_bull  = m5_trend  == 1  and m5_trend[1]  == -1
+bool flip_m5_bear  = m5_trend  == -1 and m5_trend[1]  == 1
+bool flip_m15_bull = m15_trend == 1  and m15_trend[1] == -1
+bool flip_m15_bear = m15_trend == -1 and m15_trend[1] == 1
+bool flip_h1_bull  = h1_trend  == 1  and h1_trend[1]  == -1
+bool flip_h1_bear  = h1_trend  == -1 and h1_trend[1]  == 1
+bool flip_h4_bull  = h4_trend  == 1  and h4_trend[1]  == -1
+bool flip_h4_bear  = h4_trend  == -1 and h4_trend[1]  == 1
+
+// --- Intelligent Fib Gate (v3.3) ---
+// v3.2 bug: once Fib confirmed bearish, the resulting CALL block only ever
+// decayed on a fixed timer — it never re-checked whether Fib (or the wider
+// picture) had already turned bullish again. In a choppy Fib oscillation,
+// each fresh bearish confirmation re-armed the full timer, so CALL flips
+// could stay blocked indefinitely even while VWAP and the MTF regime were
+// clearly bullish. Two fixes:
+//   1. The block now clears immediately the instant Fib itself reverses,
+//      instead of waiting out the timer.
+//   2. If Fib is still blocking but VWAP + at least an ALIGNED regime
+//      (sync_layers >= 3) both agree with the flip direction, that's
+//      treated as strong enough independent confluence to override the
+//      stale Fib read — one lagging engine no longer gets a unilateral
+//      veto over three faster-reacting ones. This is gated by
+//      fib_intelligent_override so the old strict-timer behavior is still
+//      available with one toggle if you want to compare.
+var int fib_block_call_bars = 0
+var int fib_block_put_bars  = 0
+
+if fib_flip_block
+    if fibBullish and not fibBullish[1]        // Fib just turned bull
+        fib_block_put_bars  := fib_block_bars
+        fib_block_call_bars := 0               // clear any stale CALL block immediately
+    if fibBearish and not fibBearish[1]         // Fib just turned bear
+        fib_block_call_bars := fib_block_bars
+        fib_block_put_bars  := 0               // clear any stale PUT block immediately
+
+// Decay block counters
+fib_block_call_bars := math.max(0, fib_block_call_bars - 1)
+fib_block_put_bars  := math.max(0, fib_block_put_bars - 1)
+
+bool call_override_eligible = fib_intelligent_override and vwapBullish and sync_layers >= 3
+bool put_override_eligible  = fib_intelligent_override and vwapBearish and sync_layers >= 3
+
+bool call_intel_override = fib_flip_block and fib_block_call_bars > 0 and call_override_eligible
+bool put_intel_override  = fib_flip_block and fib_block_put_bars  > 0 and put_override_eligible
+
+bool fib_allows_call = not fib_flip_block or fib_block_call_bars == 0 or call_intel_override
+bool fib_allows_put  = not fib_flip_block or fib_block_put_bars  == 0 or put_intel_override
+
+// Trail Flip Sniper entries — chart trail just flipped with MTF support
+// Cleanest entries in the system: new regime confirmed, ride from bar one
+bool trail_flip_call = flip_bull and (mtf_bull_conf or mtf_partial_bull) and bull_conf_pass and fib_allows_call
+bool trail_flip_put  = flip_bear and (mtf_bear_conf or mtf_partial_bear) and bear_conf_pass and fib_allows_put
+
+// Higher-TF flip entries — M15 or H1 trail flipping = institutional momentum shift
+bool mtf_flip_call = (flip_m15_bull or flip_h1_bull) and trail_allows_long and bull_conf_pass and fib_allows_call
+bool mtf_flip_put  = (flip_m15_bear or flip_h1_bear) and trail_allows_short and bear_conf_pass and fib_allows_put
+
+// Sovereign flip — H4 flipping is the biggest signal in the system (no conf gate — it IS the gate)
+bool sovereign_flip_call = flip_h4_bull and trail_allows_long and fib_allows_call
+bool sovereign_flip_put  = flip_h4_bear and trail_allows_short and fib_allows_put
+
+// Regime shifts — edge-only (no persistent-state spam)
+// Zone breaks included: support lost = bearish regime, resistance broken = bullish regime
+bool bearish_regime_shift = (exit_on_trail and flip_bear) or
+     (exit_on_vwap and vwapBearish and not vwapBearish[1]) or
+     (exit_on_fib  and fibBearish  and not fibBearish[1])  or
+     (exit_on_struct and bearBOS)                          or
+     (show_zones and bear_break_signal)
+bool bullish_regime_shift = (exit_on_trail and flip_bull) or
+     (exit_on_vwap and vwapBullish and not vwapBullish[1]) or
+     (exit_on_fib  and fibBullish  and not fibBullish[1])  or
+     (exit_on_struct and bullBOS)                          or
+     (show_zones and bull_break_signal)
+
+// Liquidity Zone Sniper Entries — zone retest = price returning to broken level = institutional confirmation
+// These are the highest-conviction entries in the system. Trail + confidence must agree.
+bool liq_call_entry = show_zones and bull_retest_signal and trail_allows_long  and bull_conf_pass
+bool liq_put_entry  = show_zones and bear_retest_signal and trail_allows_short and bear_conf_pass
+
+// Zone Break Momentum — structural break with trail in same direction (continuation type)
+bool liq_call_break = show_zones and bull_break_signal and trail_allows_long
+bool liq_put_break  = show_zones and bear_break_signal and trail_allows_short
+
+// Risk-aware SL / TP (ATR RR model — asset-agnostic, CFD/Vanilla/Futures)
+float call_sl  = close - current_atr * rr_sl_mult
+float call_tp1 = close + current_atr * rr_tp_mult
+float call_tp2 = close + current_atr * rr_tp_mult * 2.0
+float call_tp3 = close + current_atr * rr_tp_mult * 3.5
+float put_sl   = close + current_atr * rr_sl_mult
+float put_tp1  = close - current_atr * rr_tp_mult
+float put_tp2  = close - current_atr * rr_tp_mult * 2.0
+float put_tp3  = close - current_atr * rr_tp_mult * 3.5
+
+// PnL tracker — tracks ALL entry types (flip snipers included)
+var float last_entry_price = na
+var string last_entry_bias = ""
+var string last_entry_type = ""
+if sovereign_flip_call or mtf_flip_call or trail_flip_call or liq_call_entry or final_call_entry
+    last_entry_price := close
+    last_entry_bias  := "CALL"
+    last_entry_type  := sovereign_flip_call ? "H4-FLIP" : mtf_flip_call ? "MTF-FLIP" : trail_flip_call ? "FLIP" : liq_call_entry ? "SNIPER" : "ENTRY"
+if sovereign_flip_put or mtf_flip_put or trail_flip_put or liq_put_entry or final_put_entry
+    last_entry_price := close
+    last_entry_bias  := "PUT"
+    last_entry_type  := sovereign_flip_put ? "H4-FLIP" : mtf_flip_put ? "MTF-FLIP" : trail_flip_put ? "FLIP" : liq_put_entry ? "SNIPER" : "ENTRY"
+float pnl_pts = na(last_entry_price) ? na : last_entry_bias == "CALL" ? close - last_entry_price : last_entry_price - close
+string pnl_label = na(pnl_pts) ? "—" : (pnl_pts >= 0 ? "+" : "") + str.tostring(pnl_pts, "#.##") + " pts (" + (pnl_pts >= 0 ? "WIN" : "LOSS") + ")  [" + last_entry_type + "]"
+
+// Memory entry capture (v3.2) — records entry for later TP1/SL evaluation
+if final_call_entry or final_put_entry or trail_flip_call or trail_flip_put or mtf_flip_call or mtf_flip_put or sovereign_flip_call or sovereign_flip_put or liq_call_entry or liq_put_entry
+    mem_entry_price := close
+    mem_entry_qual := regime_quality
+    mem_entry_bias := final_call_entry or trail_flip_call or mtf_flip_call or sovereign_flip_call or liq_call_entry ? "CALL" : "PUT"
+
+// =========================================================================
+// STEP 14: VISUAL OUTPUTS (MODE-AWARE + TOGGLE-GATED — v3.2)
+// =========================================================================
+p_trail = plot(ltf_trend != ltf_trend[1] ? na : ltf_trail, "Trail", color=trend_col, linewidth=2, style=plot.style_linebr)
+p_ma    = plot(ta.ema(close, ma_len), "MA", color=color.new(trend_col, 100), linewidth=1)
+fill(p_trail, p_ma, ltf_trail, ta.ema(close, ma_len), color.new(trend_col, 85), color.new(trend_col, 96), "Trend Cloud")
+
+plotshape(flip_bull ? ltf_trail : na, "Trail Flip Bull",  shape.diamond, location.absolute, color.new(bull_color, 50), size=size.small)
+plotshape(flip_bull ? ltf_trail : na, "Trail Flip Bull2", shape.diamond, location.absolute, bull_color,                size=size.tiny)
+plotshape(flip_bear ? ltf_trail : na, "Trail Flip Bear",  shape.diamond, location.absolute, color.new(bear_color, 50), size=size.small)
+plotshape(flip_bear ? ltf_trail : na, "Trail Flip Bear2", shape.diamond, location.absolute, bear_color,                size=size.tiny)
+
+// ATM raw trigger — shows every ATM crossover regardless of confidence gate
+// (small dot below/above bar so you can see what's being filtered vs confirmed)
+plotshape(gated_call_ATM and not final_call_entry, "ATM Call (unconfirmed)", shape.circle, location.belowbar, color.new(bull_color, 60), size=size.tiny)
+plotshape(gated_put_ATM  and not final_put_entry,  "ATM Put (unconfirmed)",  shape.circle, location.abovebar, color.new(bear_color, 60), size=size.tiny)
+
+// Helper: should we show labels at all?
+bool labels_on = not clean_chart
+// Helper: mode-aware label text builder
+labelText(string base, string mode_specific) =>
+    trade_mode == "Vanilla Options" ? base : mode_specific
+
+// Confirmed entries — mode-aware and toggle-gated
+if final_call_entry and labels_on and show_entry_labels
+    string lbl = trade_mode == "Vanilla Options" ? "CALL ENTRY\nStrike: " + str.tostring(call_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "RISE ENTRY\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "LONG ENTRY\nStake: $" + str.tostring(mult_stake, "#.##") + " x" + str.tostring(mult_multiplier)
+    label.new(bar_index, low, lbl, color=color.new(bull_color, 0), textcolor=color.white, style=label.style_label_up, size=size.small)
+
+if final_put_entry and labels_on and show_entry_labels
+    string lbl = trade_mode == "Vanilla Options" ? "PUT ENTRY\nStrike: " + str.tostring(put_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "FALL ENTRY\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "SHORT ENTRY\nStake: $" + str.tostring(mult_stake, "#.##") + " x" + str.tostring(mult_multiplier)
+    label.new(bar_index, high, lbl, color=color.new(bear_color, 0), textcolor=color.white, style=label.style_label_down, size=size.small)
+
+// Continuation — toggle gated
+if continuation_call and labels_on and show_cont_labels
+    string lbl = trade_mode == "Perpetual Futures" ? "LONG CONTINUATION" :
+                 trade_mode == "Rise/Fall" ? "RISE CONTINUATION" : "CALL CONTINUATION"
+    label.new(bar_index, low, lbl, color=color.new(bull_color, 30), textcolor=color.white, style=label.style_label_up, size=size.tiny)
+
+if continuation_put and labels_on and show_cont_labels
+    string lbl = trade_mode == "Perpetual Futures" ? "SHORT CONTINUATION" :
+                 trade_mode == "Rise/Fall" ? "FALL CONTINUATION" : "PUT CONTINUATION"
+    label.new(bar_index, high, lbl, color=color.new(bear_color, 30), textcolor=color.white, style=label.style_label_down, size=size.tiny)
+
+// Regime shifts — toggle gated
+if bearish_regime_shift and labels_on and show_regime_labels
+    label.new(bar_index, high, "BEARISH REGIME SHIFT", color=color.orange, textcolor=color.white, style=label.style_label_down, size=size.small)
+
+if bullish_regime_shift and labels_on and show_regime_labels
+    label.new(bar_index, low, "BULLISH REGIME SHIFT", color=color.orange, textcolor=color.white, style=label.style_label_up, size=size.small)
+
+// Sniper entries — toggle gated, mode-aware
+if liq_call_entry and labels_on and show_sniper_labels
+    string lbl = trade_mode == "Vanilla Options" ? "SNIPER CALL\nStrike: " + str.tostring(call_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "SNIPER RISE\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "SNIPER LONG\nStake: $" + str.tostring(mult_stake, "#.##")
+    label.new(bar_index, low, lbl, color=color.new(color.yellow, 0), textcolor=color.black, style=label.style_label_up, size=size.small)
+
+if liq_put_entry and labels_on and show_sniper_labels
+    string lbl = trade_mode == "Vanilla Options" ? "SNIPER PUT\nStrike: " + str.tostring(put_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "SNIPER FALL\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "SNIPER SHORT\nStake: $" + str.tostring(mult_stake, "#.##")
+    label.new(bar_index, high, lbl, color=color.new(color.yellow, 0), textcolor=color.black, style=label.style_label_down, size=size.small)
+
+// Zone breaks — toggle gated
+if liq_call_break and not liq_call_entry and labels_on and show_break_labels
+    label.new(bar_index, low, "BREAK CALL", color=color.new(color.teal, 20), textcolor=color.white, style=label.style_label_up, size=size.tiny)
+
+if liq_put_break and not liq_put_entry and labels_on and show_break_labels
+    label.new(bar_index, high, "BREAK PUT", color=color.new(color.maroon, 20), textcolor=color.white, style=label.style_label_down, size=size.tiny)
+
+// Sovereign flips — toggle gated, mode-aware
+if sovereign_flip_call and labels_on and show_flip_labels
+    string lbl = trade_mode == "Vanilla Options" ? "H4 FLIP CALL\nStrike: " + str.tostring(call_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "H4 FLIP RISE\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "H4 FLIP LONG\nStake: $" + str.tostring(mult_stake, "#.##")
+    label.new(bar_index, low, lbl, color=color.new(color.aqua, 0), textcolor=color.black, style=label.style_label_up, size=size.normal)
+
+if sovereign_flip_put and labels_on and show_flip_labels
+    string lbl = trade_mode == "Vanilla Options" ? "H4 FLIP PUT\nStrike: " + str.tostring(put_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "H4 FLIP FALL\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "H4 FLIP SHORT\nStake: $" + str.tostring(mult_stake, "#.##")
+    label.new(bar_index, high, lbl, color=color.new(color.aqua, 0), textcolor=color.black, style=label.style_label_down, size=size.normal)
+
+// MTF flips — toggle gated
+if mtf_flip_call and not sovereign_flip_call and labels_on and show_flip_labels
+    string lbl = trade_mode == "Perpetual Futures" ? "MTF FLIP LONG" :
+                 trade_mode == "Rise/Fall" ? "MTF FLIP RISE" : "MTF FLIP CALL"
+    label.new(bar_index, low, lbl + "\nExpiry: " + str.tostring(rec_expiry) + "m", color=color.new(color.purple, 0), textcolor=color.white, style=label.style_label_up, size=size.small)
+
+if mtf_flip_put and not sovereign_flip_put and labels_on and show_flip_labels
+    string lbl = trade_mode == "Perpetual Futures" ? "MTF FLIP SHORT" :
+                 trade_mode == "Rise/Fall" ? "MTF FLIP FALL" : "MTF FLIP PUT"
+    label.new(bar_index, high, lbl + "\nExpiry: " + str.tostring(rec_expiry) + "m", color=color.new(color.purple, 0), textcolor=color.white, style=label.style_label_down, size=size.small)
+
+// Chart trail flips — toggle gated
+if trail_flip_call and not sovereign_flip_call and not mtf_flip_call and labels_on and show_flip_labels
+    string lbl = trade_mode == "Vanilla Options" ? "FLIP CALL\nStrike: " + str.tostring(call_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "FLIP RISE\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "FLIP LONG\nStake: $" + str.tostring(mult_stake, "#.##") + " x" + str.tostring(mult_multiplier)
+    label.new(bar_index, low, lbl, color=color.new(color.fuchsia, 10), textcolor=color.white, style=label.style_label_up, size=size.small)
+
+if trail_flip_put and not sovereign_flip_put and not mtf_flip_put and labels_on and show_flip_labels
+    string lbl = trade_mode == "Vanilla Options" ? "FLIP PUT\nStrike: " + str.tostring(put_strike, "#.##") + "\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 trade_mode == "Rise/Fall" ? "FLIP FALL\nExpiry: " + str.tostring(rec_expiry) + "m" :
+                 "FLIP SHORT\nStake: $" + str.tostring(mult_stake, "#.##") + " x" + str.tostring(mult_multiplier)
+    label.new(bar_index, high, lbl, color=color.new(color.fuchsia, 10), textcolor=color.white, style=label.style_label_down, size=size.small)
+
+// SL / TP lines — drawn on any confirmed entry, extend 80 bars forward
+// Persistent: deleted and redrawn when next entry fires
+var line active_sl  = na
+var line active_tp1 = na
+var line active_tp2 = na
+var line active_tp3 = na
+bool any_bull_entry = final_call_entry or trail_flip_call or mtf_flip_call or sovereign_flip_call or liq_call_entry
+bool any_bear_entry = final_put_entry  or trail_flip_put  or mtf_flip_put  or sovereign_flip_put  or liq_put_entry
+
+if any_bull_entry or any_bear_entry
+    line.delete(active_sl)
+    line.delete(active_tp1)
+    line.delete(active_tp2)
+    line.delete(active_tp3)
+    float e_sl  = any_bull_entry ? call_sl  : put_sl
+    float e_tp1 = any_bull_entry ? call_tp1 : put_tp1
+    float e_tp2 = any_bull_entry ? call_tp2 : put_tp2
+    float e_tp3 = any_bull_entry ? call_tp3 : put_tp3
+    color e_col = any_bull_entry ? bull_color : bear_color
+    active_sl  := line.new(bar_index, e_sl,  bar_index + 80, e_sl,  color=color.new(color.red, 10),   width=1, style=line.style_dashed,  extend=extend.none)
+    active_tp1 := line.new(bar_index, e_tp1, bar_index + 80, e_tp1, color=color.new(e_col, 30),        width=1, style=line.style_dotted,  extend=extend.none)
+    active_tp2 := line.new(bar_index, e_tp2, bar_index + 80, e_tp2, color=color.new(e_col, 20),        width=2, style=line.style_dotted,  extend=extend.none)
+    active_tp3 := line.new(bar_index, e_tp3, bar_index + 80, e_tp3, color=color.new(e_col, 10),        width=1, style=line.style_dashed,  extend=extend.none)
+    label.new(bar_index + 2, e_sl,  "SL",  color=color.new(color.black, 100), textcolor=color.new(color.red,   0), style=label.style_label_right, size=size.tiny)
+    label.new(bar_index + 2, e_tp1, "TP1", color=color.new(color.black, 100), textcolor=color.new(e_col, 0),       style=label.style_label_right, size=size.tiny)
+    label.new(bar_index + 2, e_tp2, "TP2", color=color.new(color.black, 100), textcolor=color.new(e_col, 0),       style=label.style_label_right, size=size.tiny)
+    label.new(bar_index + 2, e_tp3, "TP3", color=color.new(color.black, 100), textcolor=color.new(e_col, 0),       style=label.style_label_right, size=size.tiny)
+
+// Live strike levels — always-on detection, not gated on a held position
+plot(show_strikes and trade_mode == "Vanilla Options" and trail_allows_long ? call_strike : na, "Call Strike (live)", color=color.new(bull_color, 50), style=plot.style_linebr, linewidth=2)
+plot(show_strikes and trade_mode == "Vanilla Options" and trail_allows_short ? put_strike : na, "Put Strike (live)", color=color.new(bear_color, 50), style=plot.style_linebr, linewidth=2)
+
+barcolor(final_call_entry ? color.new(bull_color, 75) : final_put_entry ? color.new(bear_color, 75) : continuation_call ? color.new(bull_color, 85) : continuation_put ? color.new(bear_color, 85) : na)
+bgcolor(enableRegimeFilter ? (positive ? color.new(color.green, 95) : negative ? color.new(color.red, 95) : na) : na)
+
+_bopen = lin_reg ? ta.linreg(open, linreg_length, 0) : open
+_bhigh = lin_reg ? ta.linreg(high, linreg_length, 0) : high
+_blow  = lin_reg ? ta.linreg(low,  linreg_length, 0) : low
+plotcandle(_bopen, _bhigh, _blow, _bclose, title="Candles", color=ltf_trend == 1 ? bull_color : bear_color, wickcolor=ltf_trend == 1 ? bull_color : bear_color, bordercolor=ltf_trend == 1 ? bull_color : bear_color)
+plot(signal, color=color.blue, linewidth=2, title="Signal")
+
+// =========================================================================
+// STEP 15: LONGEVITY ZONES
+// =========================================================================
+type level
+    float top
+    float bot
+    int start
+type drawing
+    line topLn
+    line botLn
+    linefill fillLn
+    label lbl
+var upper      = array.new<level>()
+var lower      = array.new<level>()
+var upperDraw  = array.new<drawing>()
+var lowerDraw  = array.new<drawing>()
+h_zone      = ta.highest(len_z)
+l_zone      = ta.lowest(len_z)
+high_pivot  = high[1] == h_zone[1] and high < h_zone
+low_pivot   = low[1] == l_zone[1]  and low > l_zone
+halfATR     = ta.atr(20) * 0.5
+labels_at_root = lab_pos == "LastBar"
+
+if showLongevity
+    if high_pivot
+        array.push(upper, level.new(h_zone, h_zone - halfATR, bar_index - 1))
+    if low_pivot
+        array.push(lower, level.new(l_zone + halfATR, l_zone, bar_index - 1))
+    if array.size(upper) > 10
+        array.shift(upper)
+    if array.size(lower) > 10
+        array.shift(lower)
+    for i = array.size(upper) - 1 to 0
+        if array.size(upper) == 0
+            break
+        zUp = array.get(upper, i)
+        if high > zUp.top and bar_index > zUp.start
+            array.remove(upper, i)
+    for i = array.size(lower) - 1 to 0
+        if array.size(lower) == 0
+            break
+        zLo = array.get(lower, i)
+        if low < zLo.bot and bar_index > zLo.start
+            array.remove(lower, i)
+
+if barstate.islast and showLongevity
+    if array.size(upperDraw) > 0
+        for i = 0 to array.size(upperDraw) - 1
+            d = array.get(upperDraw, i)
+            line.delete(d.topLn)
+            line.delete(d.botLn)
+            if not na(d.fillLn)
+                linefill.delete(d.fillLn)
+            label.delete(d.lbl)
+        array.clear(upperDraw)
+    if array.size(lowerDraw) > 0
+        for i = 0 to array.size(lowerDraw) - 1
+            d = array.get(lowerDraw, i)
+            line.delete(d.topLn)
+            line.delete(d.botLn)
+            if not na(d.fillLn)
+                linefill.delete(d.fillLn)
+            label.delete(d.lbl)
+        array.clear(lowerDraw)
+    if array.size(upper) > 0
+        for i = 0 to array.size(upper) - 1
+            z = array.get(upper, i)
+            ln1 = line.new(z.start, z.top, bar_index, z.top, color=col_upper, width=8)
+            ln2 = line.new(z.start, z.bot, bar_index, z.bot, color=col_upper, width=8)
+            f  = linefill.new(ln1, ln2, col_upper)
+            dur = bar_index - z.start
+            daysTot = int(dur * (timeframe.in_seconds(timeframe.period) / 86400))
+            txt = daysTot >= 365 ? str.tostring(int(daysTot / 365)) + " Y (" + str.tostring(dur) + " bars)" : daysTot >= 30 ? str.tostring(int(daysTot / 30)) + " M (" + str.tostring(dur) + " bars)" : str.tostring(daysTot) + " D (" + str.tostring(dur) + " bars)"
+            lx = labels_at_root ? z.start : bar_index + labelOffsetBars
+            ly = (z.top + z.bot) / 2
+            lbl = label.new(lx, ly, txt, style=label.style_label_center, textcolor=color.white, color=color.new(color.black, 0))
+            array.push(upperDraw, drawing.new(ln1, ln2, f, lbl))
+    if array.size(lower) > 0
+        for i = 0 to array.size(lower) - 1
+            z = array.get(lower, i)
+            ln1 = line.new(z.start, z.top, bar_index, z.top, color=col_lower, width=8)
+            ln2 = line.new(z.start, z.bot, bar_index, z.bot, color=col_lower, width=8)
+            f  = linefill.new(ln1, ln2, col_lower)
+            dur = bar_index - z.start
+            daysTot = int(dur * (timeframe.in_seconds(timeframe.period) / 86400))
+            txt = daysTot >= 365 ? str.tostring(int(daysTot / 365)) + " Y (" + str.tostring(dur) + " bars)" : daysTot >= 30 ? str.tostring(int(daysTot / 30)) + " M (" + str.tostring(dur) + " bars)" : str.tostring(daysTot) + " D (" + str.tostring(dur) + " bars)"
+            lx = labels_at_root ? z.start : bar_index + labelOffsetBars
+            ly = (z.top + z.bot) / 2
+            lbl = label.new(lx, ly, txt, style=label.style_label_center, textcolor=color.white, color=color.new(color.black, 0))
+            array.push(lowerDraw, drawing.new(ln1, ln2, f, lbl))
+
+// Helper function used by both Dashboard (STEP 16) and Alerts (STEP 17)
+trendLabel(int t) =>
+    t == 1 ? "BULL" : t == -1 ? "BEAR" : "NEUT"
+
+// =========================================================================
+// Helper: map internal CALL/PUT to mode-aware display labels (Phase 2)
+// =========================================================================
+modeMap(string raw) =>
+    trade_mode == "Perpetual Futures" ? str.replace_all(str.replace_all(raw, "CALL", "LONG"), "PUT", "SHORT") : trade_mode == "Rise/Fall" ? str.replace_all(str.replace_all(raw, "CALL", "RISE"), "PUT", "FALL") : raw
+
+// =========================================================================
+// SIGNAL JSON BUILDER (v3.4 — replaces the v3.2/v3.3 Telegram HTML builder)
+// =========================================================================
+// v3.4 architecture change: Pine's only job here is to emit accurate,
+// mode-filtered JSON to your webhook (/webhook/tron). This is the single
+// source of truth — your server feeds the dashboard, the auto-trader, AND
+// forwards a clean formatted message to Telegram from this same JSON, so
+// there's exactly one thing TRON actually asserts, not a Pine-built
+// Telegram string running in parallel with a separately-built JSON that
+// could drift out of sync. Iterating on how Telegram messages look is now
+// a server-side edit, not a TradingView republish.
+//
+// "mode" in the payload matches your auto-trader's instrument values
+// exactly: "rise_fall" | "multiplier" | "vanilla" — so the two systems can
+// be cross-checked against each other rather than trusted blindly.
+// =========================================================================
+
+jstr(string s) =>
+    str.replace_all(s, "\"", "'")
+
+buildSignalJSON(string sigType, string bias, float confPct) =>
+    float strike  = bias == "CALL" ? call_strike : put_strike
+    float sl_v    = bias == "CALL" ? call_sl  : put_sl
+    float tp1_v   = bias == "CALL" ? call_tp1 : put_tp1
+    float tp2_v   = bias == "CALL" ? call_tp2 : put_tp2
+    float tp3_v   = bias == "CALL" ? call_tp3 : put_tp3
+    float delta_v = bias == "CALL" ? call_delta : put_delta
+    string modeStr = trade_mode == "Vanilla Options" ? "vanilla" : trade_mode == "Rise/Fall" ? "rise_fall" : "multiplier"
+    // Fib gate + memory transparency, carried into the JSON so the
+    // dashboard/auto-trader (and whatever forwards to Telegram) can see it
+    // without re-deriving it — same "nothing invented downstream" principle.
+    bool thisOverride  = bias == "CALL" ? call_intel_override : bias == "PUT" ? put_intel_override : false
+    int  thisBlockBars = bias == "CALL" ? fib_block_call_bars : bias == "PUT" ? fib_block_put_bars : 0
+    int  memAge        = memoryFreshness(regime_quality)
+    // Every object below is assembled on a single line on purpose — Pine
+    // requires continuation lines to be indented deeper than the first
+    // line of a statement, and getting that wrong across a dozen wrapped
+    // lines is exactly the class of bug worth designing away rather than
+    // re-debugging every time this function changes.
+    string headPart = "{\"engine\":\"TRON_ADA\",\"schema\":1,\"signal\":\"" + jstr(sigType) + "\",\"bias\":\"" + jstr(bias) + "\",\"mode\":\"" + modeStr + "\",\"symbol\":\"" + jstr(syminfo.ticker) + "\",\"tf\":\"" + jstr(timeframe.period) + "\",\"time\":" + str.tostring(time) + ",\"spot\":" + str.tostring(close) + ",\"confidence\":" + str.tostring(math.round(confPct)) + ",\"conf_bull\":" + str.tostring(math.round(bull_conf_pct)) + ",\"conf_bear\":" + str.tostring(math.round(bear_conf_pct))
+    string fractalPart = "\"fractal\":{\"h4\":\"" + trendLabel(h4_trend) + "\",\"h1\":\"" + trendLabel(h1_trend) + "\",\"m15\":\"" + trendLabel(m15_trend) + "\",\"m5\":\"" + trendLabel(m5_trend) + "\",\"sync_layers\":" + str.tostring(sync_layers) + ",\"quality\":\"" + regime_quality + "\"}"
+    string corePart = "\"core\":{\"structure\":\"" + structLabel + "\",\"vwap\":\"" + (vwapBullish ? "BULL" : vwapBearish ? "BEAR" : "NEUT") + "\",\"fib\":\"" + (fibBullish ? "BULL" : fibBearish ? "BEAR" : "NEUT") + "\",\"vp\":\"" + vp_strength + "\",\"rsi\":" + str.tostring(rsi, "#.##") + "}"
+    string fibGatePart = "\"fib_gate\":{\"blocking\":" + (thisBlockBars > 0 and not thisOverride ? "true" : "false") + ",\"bars_remaining\":" + str.tostring(thisBlockBars) + ",\"overridden\":" + (thisOverride ? "true" : "false") + "}"
+    string memoryPart = "\"memory\":{\"enabled\":" + (enable_memory ? "true" : "false") + ",\"win_rate\":" + str.tostring(memoryWinRate(regime_quality) * 100, "#.##") + ",\"age_bars\":" + (na(memAge) ? "null" : str.tostring(memAge)) + "}"
+    string setupPart = "\"setup\":{\"strike\":" + (trade_mode == "Vanilla Options" ? str.tostring(strike, "#.####") : "null") + ",\"strike_mode\":\"" + strike_mode + "\",\"expiry_min\":" + (trade_mode == "Perpetual Futures" ? "null" : str.tostring(rec_expiry)) + ",\"delta\":" + (trade_mode == "Vanilla Options" ? str.tostring(delta_v, "#.##") : "null") + ",\"iv_proxy\":" + (trade_mode == "Vanilla Options" ? str.tostring(iv_proxy, "#.####") : "null") + ",\"stake\":" + (trade_mode == "Perpetual Futures" ? str.tostring(mult_stake, "#.##") : "null") + ",\"multiplier\":" + (trade_mode == "Perpetual Futures" ? str.tostring(mult_multiplier) : "null") + ",\"sl\":" + str.tostring(sl_v, "#.####") + ",\"tp1\":" + str.tostring(tp1_v, "#.####") + ",\"tp2\":" + str.tostring(tp2_v, "#.####") + ",\"tp3\":" + str.tostring(tp3_v, "#.####") + ",\"rr\":" + str.tostring(rr_ratio, "#.##") + ",\"atr\":" + str.tostring(current_atr, "#.####") + ",\"regime_strength\":" + str.tostring(math.round(math.abs(regime_strength))) + ",\"regime_bars\":" + str.tostring(regime_bar_count) + "}"
+    string idPart = "\"signal_id\":\"" + jstr(signal_id_tag) + "-" + str.tostring(bar_index) + "\"}"
+
+    headPart + "," + fractalPart + "," + corePart + "," + fibGatePart + "," + memoryPart + "," + setupPart + "," + idPart
+
+
+// =========================================================================
+// STEP 16: COGNITIVE DASHBOARD (MODE-AWARE + MEMORY-AWARE — v3.2, Fib-gate-aware v3.3)
+// =========================================================================
+var table dashTable = na
+var string prevPlace = ""
+pos_enum = switch panelPlacement
+    "Top-Right"     => position.top_right
+    "Top-Left"      => position.top_left
+    "Bottom-Right"  => position.bottom_right
+    "Bottom-Left"   => position.bottom_left
+    "Bottom-Center" => position.bottom_center
+    => position.top_right
+
+color bg_panel   = color.new(#1e222d, 10)
+color bg_header  = color.new(#2a2e39, 10)
+color bg_section = color.new(#2a2e39, 30)
+color txt_title  = color.new(dashTextColor, 0)
+color txt_label  = color.new(color.gray, 10)
+color txt_bull   = color.new(bull_color, 0)
+color txt_bear   = color.new(bear_color, 0)
+color txt_neut   = color.new(color.gray, 0)
+color gate_pass  = color.new(#00ff00, 20)
+color gate_fail  = color.new(#ff0000, 20)
+color gate_warn  = color.new(#ffaa00, 20)
+
+string sys_bias    = ltf_trend == 1 ? "BULLISH" : ltf_trend == -1 ? "BEARISH" : "NEUTRAL"
+string sys_action_raw = sovereign_flip_call ? "H4 FLIP CALL" : sovereign_flip_put ? "H4 FLIP PUT" : mtf_flip_call ? "MTF FLIP CALL" : mtf_flip_put ? "MTF FLIP PUT" : trail_flip_call ? "FLIP CALL" : trail_flip_put ? "FLIP PUT" : liq_call_entry ? "SNIPER CALL" : liq_put_entry ? "SNIPER PUT" : final_call_entry ? "CALL SIGNAL" : final_put_entry ? "PUT SIGNAL" : liq_call_break ? "BREAK CALL" : liq_put_break ? "BREAK PUT" : continuation_call ? "CALL CONT." : continuation_put ? "PUT CONT." : "DETECTING"
+string sys_action  = modeMap(sys_action_raw)
+float  sys_conf    = ltf_trend == 1 ? bull_conf_pct : ltf_trend == -1 ? bear_conf_pct : 0.0
+string sys_waiting = ltf_trend == 1 ? (bull_conf_pass ? "ATM Trigger" : "Conf " + str.tostring(math.round(bull_conf_pct)) + "%->" + str.tostring(math.round(mem_adjusted_threshold)) + "%") : ltf_trend == -1 ? (bear_conf_pass ? "ATM Trigger" : "Conf " + str.tostring(math.round(bear_conf_pct)) + "%->" + str.tostring(math.round(mem_adjusted_threshold)) + "%") : "Trail Direction"
+string sys_flip_req = h4_trend == 1 ? "H4=BULL — trade CALL flips only" : h4_trend == -1 ? "H4=BEAR — trade PUT flips only" : "Wait for H4 direction"
+
+// v3.3: surface live Fib-gate state — is it blocking, and has intelligence overridden it
+string fib_gate_note = fib_flip_block and (fib_block_call_bars > 0 or fib_block_put_bars > 0) ? (call_intel_override ? " | Fib-block CALL overridden" : put_intel_override ? " | Fib-block PUT overridden" : " | Fib-block C:" + str.tostring(fib_block_call_bars) + " P:" + str.tostring(fib_block_put_bars)) : ""
+
+float bull_mtf_pts = mtf_bull_conf ? mtf_weight : mtf_partial_bull ? mtf_weight * 0.4 : 0.0
+float bear_mtf_pts = mtf_bear_conf ? mtf_weight : mtf_partial_bear ? mtf_weight * 0.4 : 0.0
+
+if dashOn and (na(dashTable) or panelPlacement != prevPlace)
+    dashTable := table.new(pos_enum, 4, 44, border_width=1, border_color=color.new(color.gray, 70), frame_width=1, frame_color=color.new(color.gray, 70))
+    prevPlace := panelPlacement
+
+if dashOn and not na(dashTable)
+    string dash_title = trade_mode == "Vanilla Options" ? " VANILLA OPTIONS AGENT " : trade_mode == "Rise/Fall" ? " RISE/FALL AGENT " : " MULTIPLIERS AGENT "
+    table.merge_cells(dashTable, 0, 0, 3, 0)
+    table.cell(dashTable, 0, 0, dash_title, text_color=txt_title, text_size=size.normal, bgcolor=bg_header, text_halign=text.align_left)
+
+    table.merge_cells(dashTable, 0, 1, 3, 1)
+    table.cell(dashTable, 0, 1, " Market Intelligence ", text_color=txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 2, " I AM ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 2, 3, 2)
+    table.cell(dashTable, 1, 2, sys_bias + "  •  " + sys_action + "  •  " + str.tostring(math.round(sys_conf)) + "% conf", text_color=ltf_trend == 1 ? txt_bull : txt_bear, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 3, " WAITING ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 3, 3, 3)
+    table.cell(dashTable, 1, 3, sys_waiting + fib_gate_note, text_color=gate_warn, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    // FLIP TRUTH ROW — the priority authority for every flip signal
+    // H4 = The Law. H1 = The Truth. M15 = The Timing. Chart = The Trigger.
+    string flip_truth_dir   = h4_trend == 1 ? "BULL" : "BEAR"
+    int    flip_layers_bull = (h4_trend == 1 ? 1 : 0) + (h1_trend == 1 ? 1 : 0) + (m15_trend == 1 ? 1 : 0) + (ltf_trend == 1 ? 1 : 0)
+    int    flip_layers_bear = (h4_trend == -1 ? 1 : 0) + (h1_trend == -1 ? 1 : 0) + (m15_trend == -1 ? 1 : 0) + (ltf_trend == -1 ? 1 : 0)
+    int    flip_layers      = ltf_trend == 1 ? flip_layers_bull : flip_layers_bear
+    string flip_active      = flip_h4_bull or flip_h4_bear ? "H4 FLIPPED" : flip_h1_bull or flip_h1_bear ? "H1 FLIPPED" : flip_m15_bull or flip_m15_bear ? "M15 FLIPPED" : flip_bull or flip_bear ? "CHART FLIP" : "Holding"
+    color  flip_truth_col   = h4_trend == ltf_trend ? (flip_layers >= 3 ? gate_pass : gate_warn) : gate_fail
+
+    table.cell(dashTable, 0, 4, " FLIP TRUTH ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 4, "H4=" + flip_truth_dir, text_color=h4_trend == 1 ? txt_bull : txt_bear, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 4, str.tostring(flip_layers) + "/4 aligned", text_color=flip_truth_col, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 4, flip_active, text_color=flip_active == "Holding" ? txt_neut : gate_warn, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    // FRACTAL section — H4 / H1 / M15 / Chart with live flip indicators
+    table.merge_cells(dashTable, 0, 5, 3, 5)
+    string h4_flip_badge = flip_h4_bull ? " << FLIP BULL" : flip_h4_bear ? " << FLIP BEAR" : ""
+    table.cell(dashTable, 0, 5, " FRACTAL  L1 H4: " + trendLabel(h4_trend) + h4_flip_badge + " ", text_color=h4_trend == 1 ? txt_bull : h4_trend == -1 ? txt_bear : txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 6, " H1 ANCHOR ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 6, h1_trend == 1 ? "BULL" : h1_trend == -1 ? "BEAR" : "NEUT", text_color=h1_trend == 1 ? txt_bull : h1_trend == -1 ? txt_bear : txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 6, flip_h1_bull or flip_h1_bear ? "FLIP!" : "L2", text_color=flip_h1_bull or flip_h1_bear ? gate_warn : color.new(color.gray, 50), text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 6, h1_trend == h4_trend ? "OK" : "WARN", text_color=h1_trend == h4_trend ? gate_pass : gate_warn, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 7, " M15 FILTER ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 7, m15_trend == 1 ? "BULL" : m15_trend == -1 ? "BEAR" : "NEUT", text_color=m15_trend == 1 ? txt_bull : m15_trend == -1 ? txt_bear : txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 7, flip_m15_bull or flip_m15_bear ? "FLIP!" : (mtf_bullish or mtf_bearish ? "L3-OK" : "L3"), text_color=flip_m15_bull or flip_m15_bear ? gate_warn : (mtf_bullish or mtf_bearish ? gate_pass : color.new(color.gray, 50)), text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 7, m15_trend == h4_trend ? "OK" : "WARN", text_color=m15_trend == h4_trend ? gate_pass : gate_warn, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 8, " CHART EXEC ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 8, ltf_trend == 1 ? "BULL" : ltf_trend == -1 ? "BEAR" : "NEUT", text_color=ltf_trend == 1 ? txt_bull : ltf_trend == -1 ? txt_bear : txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 8, flip_bull or flip_bear ? "FLIP!" : (bullBOS ? "BOS+" : bearBOS ? "BOS-" : "L4"), text_color=flip_bull or flip_bear ? gate_warn : (bullBOS ? txt_bull : bearBOS ? txt_bear : color.new(color.gray, 50)), text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 8, ltf_trend == h4_trend ? "OK" : "WARN", text_color=ltf_trend == h4_trend ? gate_pass : gate_warn, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 9, 3, 9)
+    table.cell(dashTable, 0, 9, " CALL -> " + str.tostring(math.round(bull_conf_pct)) + "% (need " + str.tostring(conf_threshold) + "%) ", text_color=txt_bull, text_size=size.small, bgcolor=color.new(bull_color, 85), text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 10, " MTF ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 10, mtf_bull_conf ? "FULL" : mtf_partial_bull ? "PARTIAL" : "FAIL", text_color=mtf_bull_conf ? gate_pass : mtf_partial_bull ? gate_warn : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 10, "+" + str.tostring(bull_mtf_pts, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 10, mtf_bull_conf ? "OK" : mtf_partial_bull ? "WARN" : "FAIL", text_color=mtf_bull_conf ? gate_pass : mtf_partial_bull ? gate_warn : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 11, " STRUCT ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 11, struct_bull_conf ? "HH/HL" : "NO", text_color=struct_bull_conf ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 11, "+" + str.tostring(struct_bull_conf ? struct_weight : 0.0, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 11, struct_bull_conf ? "OK" : "FAIL", text_color=struct_bull_conf ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 12, " RSI ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 12, positive ? "POS" : "NO", text_color=positive ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 12, "+" + str.tostring(positive ? rsi_weight : 0.0, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 12, positive ? "OK" : "FAIL", text_color=positive ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 13, " VWAP ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 13, vwapBullish ? "BULL" : "NO", text_color=vwapBullish ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 13, "+" + str.tostring(vwapBullish ? vwap_weight : 0.0, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 13, vwapBullish ? "OK" : "FAIL", text_color=vwapBullish ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 14, " FIB ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 14, requireFibTrend ? (fibBullish ? "BULL" : "NO") : "OFF", text_color=requireFibTrend ? (fibBullish ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 14, requireFibTrend ? "+" + str.tostring(fibBullish ? fib_weight : 0.0, "#.#") : "—", text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 14, requireFibTrend ? (fibBullish ? "OK" : "FAIL") : "SKIP", text_color=requireFibTrend ? (fibBullish ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 15, " VP ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 15, vpEnabled ? (vp_bullish_conf ? ">VAL" : "NO") : "OFF", text_color=vpEnabled ? (vp_bullish_conf ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 15, vpEnabled ? "+" + str.tostring(vp_bullish_conf ? vp_weight : 0.0, "#.#") : "—", text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 15, vpEnabled ? (vp_bullish_conf ? "OK" : "FAIL") : "SKIP", text_color=vpEnabled ? (vp_bullish_conf ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 16, 3, 16)
+    table.cell(dashTable, 0, 16, " PUT -> " + str.tostring(math.round(bear_conf_pct)) + "% (need " + str.tostring(conf_threshold) + "%) ", text_color=txt_bear, text_size=size.small, bgcolor=color.new(bear_color, 85), text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 17, " MTF ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 17, mtf_bear_conf ? "FULL" : mtf_partial_bear ? "PARTIAL" : "FAIL", text_color=mtf_bear_conf ? gate_pass : mtf_partial_bear ? gate_warn : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 17, "+" + str.tostring(bear_mtf_pts, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 17, mtf_bear_conf ? "OK" : mtf_partial_bear ? "WARN" : "FAIL", text_color=mtf_bear_conf ? gate_pass : mtf_partial_bear ? gate_warn : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 18, " STRUCT ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 18, struct_bear_conf ? "LH/LL" : "NO", text_color=struct_bear_conf ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 18, "+" + str.tostring(struct_bear_conf ? struct_weight : 0.0, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 18, struct_bear_conf ? "OK" : "FAIL", text_color=struct_bear_conf ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 19, " RSI ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 19, negative ? "NEG" : "NO", text_color=negative ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 19, "+" + str.tostring(negative ? rsi_weight : 0.0, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 19, negative ? "OK" : "FAIL", text_color=negative ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 20, " VWAP ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 20, vwapBearish ? "BEAR" : "NO", text_color=vwapBearish ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 20, "+" + str.tostring(vwapBearish ? vwap_weight : 0.0, "#.#"), text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 20, vwapBearish ? "OK" : "FAIL", text_color=vwapBearish ? gate_pass : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 21, " FIB ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 21, requireFibTrend ? (fibBearish ? "BEAR" : "NO") : "OFF", text_color=requireFibTrend ? (fibBearish ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 21, requireFibTrend ? "+" + str.tostring(fibBearish ? fib_weight : 0.0, "#.#") : "—", text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 21, requireFibTrend ? (fibBearish ? "OK" : "FAIL") : "SKIP", text_color=requireFibTrend ? (fibBearish ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 22, " VP ", text_color=txt_label, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 22, vpEnabled ? (vp_bearish_conf ? "<VAH" : "NO") : "OFF", text_color=vpEnabled ? (vp_bearish_conf ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 22, vpEnabled ? "+" + str.tostring(vp_bearish_conf ? vp_weight : 0.0, "#.#") : "—", text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 22, vpEnabled ? (vp_bearish_conf ? "OK" : "FAIL") : "SKIP", text_color=vpEnabled ? (vp_bearish_conf ? gate_pass : gate_fail) : txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 23, 3, 23)
+    string dash_section = trade_mode == "Vanilla Options" ? " VANILLA OPTIONS " : trade_mode == "Rise/Fall" ? " RISE/FALL SETUP " : " MULTIPLIER SIZING "
+    table.cell(dashTable, 0, 23, dash_section, text_color=txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 24, " LIVE STRIKES ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 24, 3, 24)
+    string strike_text = trade_mode == "Vanilla Options" ? "CALL " + str.tostring(call_strike, "#.##") + "  •  PUT " + str.tostring(put_strike, "#.##") + " (" + strike_mode + ")" : trade_mode == "Rise/Fall" ? "Direction: RISE or FALL | Expiry: " + str.tostring(rec_expiry) + "m" : "Stake $" + str.tostring(mult_stake, "#.##") + " × " + str.tostring(mult_multiplier) + "x  (Capped Loss: $" + str.tostring(mult_stake, "#.##") + ")"
+    table.cell(dashTable, 1, 24, strike_text, text_color=txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 25, " EXPIRY ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 25, 3, 25)
+    string expiry_text = trade_mode == "Perpetual Futures" ? "No expiry — run until manual close" : str.tostring(rec_expiry) + " minutes"
+    table.cell(dashTable, 1, 25, expiry_text, text_color=txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 26, " CONTINUATION ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 26, 3, 26)
+    string cont_text_raw = continuation_call ? "CALL momentum re-confirm" : continuation_put ? "PUT momentum re-confirm" : "—"
+    string cont_text = modeMap(cont_text_raw)
+    table.cell(dashTable, 1, 26, cont_text, text_color=continuation_call ? gate_pass : continuation_put ? gate_pass : txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 27, 3, 27)
+    table.cell(dashTable, 0, 27, " EXECUTION ", text_color=txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 28, " TRIGGER ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    string trig_label = trig_call_ATM ? "ATM CALL" : trig_call_smart ? "SMART CALL" : trig_put_ATM ? "ATM PUT" : trig_put_smart ? "SMART PUT" : "WAIT"
+    color  trig_color = trig_call_ATM or trig_call_smart ? txt_bull : trig_put_ATM or trig_put_smart ? txt_bear : txt_neut
+    table.cell(dashTable, 1, 28, trig_label, text_color=trig_color, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 28, "DIR", text_color=color.new(color.gray, 50), text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 28, trail_allows_long ? "C" : trail_allows_short ? "P" : "—", text_color=trail_allows_long ? gate_pass : trail_allows_short ? gate_fail : txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 29, " CONF GATE ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 29, 3, 29)
+    string conf_label = final_call_entry ? "EXEC CALL" : final_put_entry ? "EXEC PUT" : (bull_conf_pass or bear_conf_pass) ? "CONF OK, NO TRIG" : "LOW CONF"
+    color  conf_color = final_call_entry ? txt_bull : final_put_entry ? txt_bear : gate_warn
+    table.cell(dashTable, 1, 29, conf_label, text_color=conf_color, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 30, 3, 30)
+    table.cell(dashTable, 0, 30, " REGIME INTELLIGENCE ", text_color=txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    // v3.2 Memory row (inserted after REGIME INTELLIGENCE header)
+    if enable_memory
+        table.cell(dashTable, 0, 31, " MEMORY ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+        table.merge_cells(dashTable, 1, 31, 3, 31)
+        float wr = memoryWinRate(regime_quality)
+        int mem_age_dash = memoryFreshness(regime_quality)
+        string mem_txt = regime_quality + " WR: " + str.tostring(wr * 100, "#.##") + "% (" + str.tostring(array.size(
+            regime_quality == "SOVEREIGN" ? mem_sovereign : regime_quality == "ALIGNED" ? mem_aligned : regime_quality == "MIXED" ? mem_mixed : mem_opposed
+        )) + " samples" + (na(mem_age_dash) ? "" : ", last " + str.tostring(mem_age_dash) + " bars ago") + ")"
+        color mem_col = wr > 0.6 ? gate_pass : wr < 0.4 ? gate_fail : gate_warn
+        table.cell(dashTable, 1, 31, mem_txt, text_color=mem_col, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 32, " STRENGTH ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 32, 2, 32)
+    color rstr_color = regime_strength > 30 ? gate_pass : regime_strength < -30 ? gate_fail : gate_warn
+    table.cell(dashTable, 1, 32, str.tostring(math.round(math.abs(regime_strength))) + "% (" + str.tostring(regime_bar_count) + " bars)", text_color=rstr_color, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 32, regime_quality, text_color=regime_quality == "SOVEREIGN" ? gate_pass : regime_quality == "ALIGNED" ? gate_pass : regime_quality == "MIXED" ? gate_warn : gate_fail, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 33, " IV PROXY ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 33, trade_mode == "Vanilla Options" ? str.tostring(math.round(iv_proxy * 100)) + "% ann." : "—", text_color=txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 33, "RR", text_color=color.new(color.gray, 50), text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 33, "1:" + str.tostring(rr_ratio, "#.#"), text_color=rr_ratio >= 1.5 ? gate_pass : gate_warn, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 34, " DELTA ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.cell(dashTable, 1, 34, trade_mode == "Vanilla Options" ? "C: " + str.tostring(call_delta, "#.##") : "—", text_color=txt_bull, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 34, trade_mode == "Vanilla Options" ? "P: " + str.tostring(put_delta, "#.##") : "—", text_color=txt_bear, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 34, trade_mode == "Vanilla Options" ? (call_delta >= 0.4 and call_delta <= 0.6 ? "ATM" : call_delta < 0.4 ? "OTM" : "ITM") : "—", text_color=txt_neut, text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 35, 3, 35)
+    table.cell(dashTable, 0, 35, " SIGNAL P&L (last entry vs now) ", text_color=txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 36, " PNL ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 36, 3, 36)
+    color pnl_color = na(pnl_pts) ? txt_neut : pnl_pts >= 0 ? gate_pass : gate_fail
+    table.cell(dashTable, 1, 36, pnl_label, text_color=pnl_color, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 37, 3, 37)
+    table.cell(dashTable, 0, 37, " ACTIVE SL / TP LEVELS ", text_color=txt_title, text_size=size.small, bgcolor=bg_section, text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 38, " SL ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    float dash_sl  = last_entry_bias == "CALL" ? call_sl  : last_entry_bias == "PUT" ? put_sl  : na
+    float dash_tp1 = last_entry_bias == "CALL" ? call_tp1 : last_entry_bias == "PUT" ? put_tp1 : na
+    float dash_tp2 = last_entry_bias == "CALL" ? call_tp2 : last_entry_bias == "PUT" ? put_tp2 : na
+    float dash_tp3 = last_entry_bias == "CALL" ? call_tp3 : last_entry_bias == "PUT" ? put_tp3 : na
+    table.cell(dashTable, 1, 38, na(dash_sl) ? "—" : str.tostring(dash_sl, "#.##"), text_color=gate_fail, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 2, 38, "RR", text_color=color.new(color.gray, 50), text_size=size.tiny, bgcolor=bg_panel, text_halign=text.align_center)
+    table.cell(dashTable, 3, 38, "1:" + str.tostring(rr_ratio, "#.#"), text_color=rr_ratio >= 1.5 ? gate_pass : gate_warn, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 39, " TP1/2/3 ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 39, 3, 39)
+    string tp_text = na(dash_tp1) ? "—" : str.tostring(dash_tp1, "#.##") + "  /  " + str.tostring(dash_tp2, "#.##") + "  /  " + str.tostring(dash_tp3, "#.##")
+    color  tp_col  = last_entry_bias == "CALL" ? txt_bull : last_entry_bias == "PUT" ? txt_bear : txt_neut
+    table.cell(dashTable, 1, 39, tp_text, text_color=tp_col, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.merge_cells(dashTable, 0, 40, 3, 40)
+    table.cell(dashTable, 0, 40, " LIQUIDITY ZONES (Sniper Engine) ", text_color=color.new(color.yellow, 10), text_size=size.small, bgcolor=color.new(#2a2e39, 30), text_halign=text.align_left)
+
+    table.cell(dashTable, 0, 41, " SNIPER ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 41, 3, 41)
+    string sniper_txt_raw = sovereign_flip_call ? "H4 SOVEREIGN FLIP — CALL (biggest signal)" : sovereign_flip_put ? "H4 SOVEREIGN FLIP — PUT (biggest signal)" : mtf_flip_call ? "MTF FLIP CALL — M15/H1 trail flipped" : mtf_flip_put ? "MTF FLIP PUT — M15/H1 trail flipped" : trail_flip_call ? "TRAIL FLIP CALL — new regime, ride it" : trail_flip_put ? "TRAIL FLIP PUT — new regime, ride it" : liq_call_entry ? "SNIPER CALL — Zone retest confirmed" : liq_put_entry ? "SNIPER PUT — Zone retest confirmed" : show_zones ? "Watching..." : "Enable Liquidity Zones for zone snipers"
+    string sniper_txt = modeMap(sniper_txt_raw)
+    color  sniper_col = sovereign_flip_call or mtf_flip_call or trail_flip_call or liq_call_entry ? txt_bull : sovereign_flip_put or mtf_flip_put or trail_flip_put or liq_put_entry ? txt_bear : txt_neut
+    table.cell(dashTable, 1, 41, sniper_txt, text_color=sniper_col, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 42, " BREAK ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 42, 3, 42)
+    string break_txt_raw = liq_call_break ? "BULL BREAK — Resistance taken, momentum" : liq_put_break ? "BEAR BREAK — Support lost, momentum" : show_zones ? "No zone break this bar" : "—"
+    string break_txt = modeMap(break_txt_raw)
+    color  break_col = liq_call_break ? txt_bull : liq_put_break ? txt_bear : txt_neut
+    table.cell(dashTable, 1, 42, break_txt, text_color=break_col, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+    table.cell(dashTable, 0, 43, " ZONES ", text_color=txt_label, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_left)
+    table.merge_cells(dashTable, 1, 43, 3, 43)
+    string zones_txt = show_zones ? (str.tostring(zones.size()) + " active zones  •  Bull: " + (bull_break_signal ? "BRK" : bull_retest_signal ? "RET" : "—") + "  Bear: " + (bear_break_signal ? "BRK" : bear_retest_signal ? "RET" : "—")) : "OFF — Enable in section 2"
+    table.cell(dashTable, 1, 43, zones_txt, text_color=txt_neut, text_size=size.small, bgcolor=bg_panel, text_halign=text.align_center)
+
+else if not dashOn and not na(dashTable)
+    table.clear(dashTable, 0, 0, 3, 43)
+    dashTable := na
+    prevPlace := ""
+
+// =========================================================================
+// STEP 17: ALERTS — mode-filtered JSON webhook emitter (v3.4)
+//
+// TradingView Alert setup (ONE alert, condition = "Any alert() function call"):
+//   Webhook URL: https://<your-deployed-command-center>/webhook/tron
+//   Message: {{alert_message}}
+//
+// This is the ONLY alert you need. Every alert() call below fires pure
+// JSON — no HTML, no Telegram formatting. Your server receives it, feeds
+// the dashboard + auto-trader, and forwards a clean formatted message to
+// Telegram itself. This is the "clean pipeline": whatever JSON leaves this
+// script is the one and only thing anything downstream acts on.
+//
+// v3.4 mode gating — each signal FAMILY is only eligible to fire while
+// Mode (group 0) matches what that family is meant for:
+//   Rise/Fall    -> ATM entries, Continuations, Trail/MTF/H4 Flips
+//                   (+ Zone Sniper/Break only if rf_include_zones is ON)
+//   Multipliers  -> everything (ATM, Continuation, Flips, Sniper, Break)
+//   Vanilla Opts -> everything (ATM, Continuation, Flips, Sniper, Break)
+// Regime Shift / BOS are risk-warning signals, not entries, so they fire
+// in every mode regardless — removing risk context isn't on the table.
+// =========================================================================
+
+bool mode_allows_zones = trade_mode != "Rise/Fall" or rf_include_zones
+
+if final_call_entry and alert_atm_entry
+    alert(buildSignalJSON("CALL_ENTRY", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if final_put_entry and alert_atm_entry
+    alert(buildSignalJSON("PUT_ENTRY", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+if continuation_call and alert_continuation
+    alert(buildSignalJSON("CALL_CONTINUATION", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if continuation_put and alert_continuation
+    alert(buildSignalJSON("PUT_CONTINUATION", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+if bullish_regime_shift and alert_regime_shift
+    alert(buildSignalJSON("BULL_REGIME_SHIFT", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if bearish_regime_shift and alert_regime_shift
+    alert(buildSignalJSON("BEAR_REGIME_SHIFT", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+if bullBOS and alert_bos
+    alert(buildSignalJSON("BULL_BOS", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if bearBOS and alert_bos
+    alert(buildSignalJSON("BEAR_BOS", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+
+if liq_call_entry and alert_zone_sniper and mode_allows_zones
+    alert(buildSignalJSON("SNIPER_CALL", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if liq_put_entry and alert_zone_sniper and mode_allows_zones
+    alert(buildSignalJSON("SNIPER_PUT", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+if liq_call_break and alert_zone_break and mode_allows_zones
+    alert(buildSignalJSON("CALL_ZONE_BREAK", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if liq_put_break and alert_zone_break and mode_allows_zones
+    alert(buildSignalJSON("PUT_ZONE_BREAK", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+
+if sovereign_flip_call and alert_h4_flip
+    alert(buildSignalJSON("H4_FLIP_CALL", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if sovereign_flip_put and alert_h4_flip
+    alert(buildSignalJSON("H4_FLIP_PUT", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+if mtf_flip_call and not sovereign_flip_call and alert_mtf_flip
+    alert(buildSignalJSON("MTF_FLIP_CALL", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if mtf_flip_put and not sovereign_flip_put and alert_mtf_flip
+    alert(buildSignalJSON("MTF_FLIP_PUT", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+if trail_flip_call and not sovereign_flip_call and not mtf_flip_call and alert_trail_flip
+    alert(buildSignalJSON("TRAIL_FLIP_CALL", "CALL", bull_conf_pct), alert.freq_once_per_bar_close)
+if trail_flip_put and not sovereign_flip_put and not mtf_flip_put and alert_trail_flip
+    alert(buildSignalJSON("TRAIL_FLIP_PUT", "PUT", bear_conf_pct), alert.freq_once_per_bar_close)
+
+// Static alertcondition() entries kept for TradingView's Alert dialog dropdown
+// (informational only — the live webhook subscribes to "Any alert() function call" above)
+alertcondition(final_call_entry,    title="Vanilla Call Entry",      message="TRON: CALL ENTRY")
+alertcondition(final_put_entry,     title="Vanilla Put Entry",       message="TRON: PUT ENTRY")
+alertcondition(continuation_call,   title="Call Continuation",       message="TRON: CALL CONTINUATION")
+alertcondition(continuation_put,    title="Put Continuation",        message="TRON: PUT CONTINUATION")
+alertcondition(bullish_regime_shift, title="Bullish Regime Shift",   message="TRON: BULLISH REGIME SHIFT")
+alertcondition(bearish_regime_shift, title="Bearish Regime Shift",   message="TRON: BEARISH REGIME SHIFT")
+alertcondition(bull_conf_pass and not bull_conf_pass[1], title="Call Confidence Pass", message="TRON: CALL CONFIDENCE THRESHOLD MET")
+alertcondition(bear_conf_pass and not bear_conf_pass[1], title="Put Confidence Pass",  message="TRON: PUT CONFIDENCE THRESHOLD MET")
+alertcondition(bullBOS,             title="Bullish BOS",             message="TRON: BULLISH BREAK OF STRUCTURE")
+alertcondition(bearBOS,             title="Bearish BOS",             message="TRON: BEARISH BREAK OF STRUCTURE")
+alertcondition(liq_call_entry,      title="Sniper Call Entry",       message="TRON: SNIPER CALL — Zone Retest")
+alertcondition(liq_put_entry,       title="Sniper Put Entry",        message="TRON: SNIPER PUT — Zone Retest")
+alertcondition(liq_call_break,      title="Call Zone Break",         message="TRON: CALL BREAK — Zone Momentum")
+alertcondition(liq_put_break,       title="Put Zone Break",          message="TRON: PUT BREAK — Zone Momentum")
+alertcondition(trail_flip_call,     title="Trail Flip Call",         message="TRON: TRAIL FLIP CALL")
+alertcondition(trail_flip_put,      title="Trail Flip Put",          message="TRON: TRAIL FLIP PUT")
+alertcondition(mtf_flip_call,       title="MTF Flip Call (M15/H1)",  message="TRON: MTF FLIP CALL — M15/H1 Trail")
+alertcondition(mtf_flip_put,        title="MTF Flip Put (M15/H1)",   message="TRON: MTF FLIP PUT — M15/H1 Trail")
+alertcondition(sovereign_flip_call, title="H4 Sovereign Flip Call",  message="TRON: H4 SOVEREIGN FLIP — CALL")
+alertcondition(sovereign_flip_put,  title="H4 Sovereign Flip Put",   message="TRON: H4 SOVEREIGN FLIP — PUT")
